@@ -235,6 +235,15 @@ final class DuplexPlanner: @unchecked Sendable {
         return nil
     }
 
+    /// Whether the request is for the web: it says so, or names the browser.
+    static func asksForWeb(_ scope: Scope) -> Bool {
+        let cues = ["search", "google", "bing", "look up", "lookup", "web", "online", "internet", "browse", "browser",
+                    "website", "site"]
+        if cues.contains(where: { scope.words.contains(wordForm($0)) }) { return true }
+        guard let (_, browser) = defaultBrowser() else { return false }
+        return scope.words.contains(wordForm(browser))
+    }
+
     static func searchURL(_ query: String) -> URL? {
         var parts = URLComponents(string: "https://www.google.com/search")
         parts?.queryItems = [URLQueryItem(name: "q", value: query)]
@@ -400,9 +409,15 @@ final class DuplexPlanner: @unchecked Sendable {
             }
             return Self.screen(last.text, scope, required: required)
         }
-        /// A web page opens in the default browser, which then becomes part of the request.
-        func addBrowser() {
-            if let (id, name) = Self.defaultBrowser() { scope.apps[id] = name }
+        /// Open a web page in the default browser. Skyfall checks the browser against the app list as it opens
+        /// the page, so the open runs with the browser on a trial copy; the request keeps it only if it opened.
+        func openPage(_ url: URL) async -> String {
+            var trial = scope
+            if let (id, name) = Self.defaultBrowser() { trial.apps[id] = name }
+            let reply = await hooks.step(call(.open) { $0.url = url.absoluteString }, trial.settings)
+            if reply.isError { return "ERROR: " + Self.screen(reply.text, scope, required: false) }
+            scope = trial
+            return Self.screen(reply.text, scope, required: false)
         }
         let str = { (key: String) in (args[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
         switch name {
@@ -432,16 +447,17 @@ final class DuplexPlanner: @unchecked Sendable {
                 guard let url = Self.address(text, scope) else {
                     return "ERROR: not opened. Only sites the user named may be opened; use search for anything else."
                 }
-                addBrowser()
-                return await run([call(.open) { $0.url = url.absoluteString }], scope)
+                return await openPage(url)
             }
             guard let app = str("app") else { return "ERROR: give app or url" }
             guard scope.allows(app: app) else { return "ERROR: only apps the user named may be opened; \(app) wasn't." }
             return await run([call(.open) { $0.app = app }], scope)
         case "search":
             guard let query = str("query"), let url = Self.searchURL(query) else { return "ERROR: give query" }
-            addBrowser()
-            return await run([call(.open) { $0.url = url.absoluteString }], scope)
+            guard Self.asksForWeb(scope) else {
+                return "ERROR: the user didn't ask for a web search or page, so no search was opened."
+            }
+            return await openPage(url)
         case "open_folder":
             let keys = ["Downloads": "cmd+option+l", "Documents": "cmd+shift+o", "Desktop": "cmd+shift+d",
                         "Home": "cmd+shift+h", "Applications": "cmd+shift+a"][str("name") ?? ""]
