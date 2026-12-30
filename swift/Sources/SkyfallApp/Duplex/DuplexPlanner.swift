@@ -43,8 +43,9 @@ enum DuplexPlannerSettings {
 
 /// What the planner needs from the app.
 struct DuplexPlannerHooks: Sendable {
-    /// Run one Skyfall agent step (look / click / type / press / scroll / open) in this app.
-    var step: @Sendable (AgentCall) async -> AgentReply
+    /// Run one Skyfall agent step (look / click / type / press / scroll / open) in this app, under these
+    /// settings (which carry the request's app limits, enforced by Skyfall where it acts).
+    var step: @Sendable (AgentCall, AgentSettings) async -> AgentReply
     /// A request started (the text) — for MiniCPM-o.
     var started: @Sendable (String) -> Void
     /// A request ended: status ("done", "failed", "cancelled") and one sentence of what happened.
@@ -95,20 +96,64 @@ final class DuplexPlanner: @unchecked Sendable {
         AXIsProcessTrusted() && !IsSecureEventInputEnabled() && !SkyfallCore.focusedFieldIsSecure()
     }
 
-    /// What one request may touch, fixed when it starts.
+    /// What one request may touch. Each request has its own.
     struct Scope: Sendable {
         /// The request as whole words: " open github and search "
         let words: String
-        /// Apps (exact names, lowercased): the one in front when asked, the ones the request names, Finder.
-        let apps: Set<String>
+        /// The request's literal tokens, lowercased, with hosts taken out of any addresses: "github.com"
+        let tokens: Set<String>
+        /// Apps by bundle id: the one in front when asked, the ones the request names, Finder, and the browser
+        /// once the request opens a web page. Skyfall enforces this list itself, where it reads and acts.
+        var apps: [String: String]
         /// This request's random marker around screen text, which a page can't guess.
         let tag: String
 
-        func allows(app: String) -> Bool { apps.contains(DuplexPlanner.appKey(app)) }
-        func mentions(_ phrase: String) -> Bool {
-            let p = DuplexPlanner.wordForm(phrase)
-            return p.count > 2 && words.contains(p)
+        func allows(app: String) -> Bool { apps.values.contains { DuplexPlanner.appKey($0) == DuplexPlanner.appKey(app) } }
+
+        var settings: AgentSettings {
+            var settings = DuplexPlanner.agentSettings
+            settings.setLimits(AgentLimits(apps: apps), for: DuplexPlanner.client)
+            return settings
         }
+    }
+
+    static func tokens(_ request: String) -> Set<String> {
+        let trim = CharacterSet.punctuationCharacters.union(.symbols).union(.whitespacesAndNewlines)
+        var out = Set<String>()
+        for raw in request.lowercased().split(whereSeparator: { $0.isWhitespace }) {
+            var token = String(raw)
+            if token.contains("://") { token = URL(string: token)?.host?.lowercased() ?? "" }
+            else if let slash = token.firstIndex(of: "/") { token = String(token[..<slash]) }
+            token = token.trimmingCharacters(in: trim)
+            if !token.isEmpty { out.insert(token) }
+        }
+        return out
+    }
+
+    /// Bundle ids of apps called exactly `name` (running or installed).
+    static func bundleIds(named name: String) -> [String] {
+        let key = appKey(name)
+        var ids = NSWorkspace.shared.runningApplications
+            .filter { appKey($0.localizedName ?? "") == key }.compactMap(\.bundleIdentifier)
+        for url in installedApps() where appKey(url.deletingPathExtension().lastPathComponent) == key {
+            if let id = Bundle(url: url)?.bundleIdentifier { ids.append(id) }
+        }
+        return Array(Set(ids))
+    }
+
+    static func installedApps() -> [URL] {
+        let folders = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities",
+                       NSHomeDirectory() + "/Applications"]
+        return folders.flatMap { folder in
+            ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [])
+                .filter { $0.hasSuffix(".app") }.map { URL(fileURLWithPath: folder).appendingPathComponent($0) }
+        }
+    }
+
+    static func defaultBrowser() -> (String, String)? {
+        guard let probe = URL(string: "https://example.com"), let app = NSWorkspace.shared.urlForApplication(toOpen: probe),
+              let bundle = Bundle(url: app), let id = bundle.bundleIdentifier else { return nil }
+        return (id, app.deletingPathExtension().lastPathComponent)
     }
 
     static func appKey(_ name: String) -> String {
@@ -123,22 +168,33 @@ final class DuplexPlanner: @unchecked Sendable {
         return " " + words.joined(separator: " ") + " "
     }
 
-    /// The app Skyfall says a listing is for: its first `App:` line (Skyfall's own notes come first).
+    /// The app a reply is about: its first `App:` line (Skyfall's own notes come first), or its
+    /// `In front now:` line. nil when it names none (or says it is an app this agent may not use).
     static func appName(in listing: String) -> String? {
-        for line in listing.split(separator: "\n").prefix(12) where line.hasPrefix("App: ") {
-            return String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        for line in listing.split(separator: "\n").prefix(12) {
+            if line.hasPrefix("App: ") { return String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces) }
+        }
+        for line in listing.split(separator: "\n") {
+            guard let range = line.range(of: "In front now: ") else { continue }
+            var name = String(line[range.upperBound...])
+            if let comma = name.range(of: ", window ") { name = String(name[..<comma.lowerBound]) }
+            name = name.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            return name.hasPrefix("an app this agent may not use") ? nil : name
         }
         return nil
     }
 
-    /// Screen text for the model, only from apps in scope. `required`: withhold it when the app can't be told.
+    static let listingMark = "Content (controls start with a dash):"
+
+    /// Screen text for the model, only from apps in scope (errors included). A window listing whose app can't be
+    /// told, or anything for `required`, is withheld; a short note with no app in it passes.
     static func screen(_ text: String, _ scope: Scope, required: Bool) -> String {
-        if text.hasPrefix("ERROR:") { return text }
         guard let app = appName(in: text) else {
-            return required ? "ERROR: couldn't tell which app this is, so its contents are withheld." : text
+            let isListing = text.contains(listingMark) || text.count > 600
+            return required || isListing ? "(contents withheld: couldn't tell which app they are from)" : text
         }
         guard scope.allows(app: app) else {
-            return "ERROR: \(app) is in front now but isn't part of the request, so its contents are withheld."
+            return "(contents withheld: \(app) is in front but isn't part of the request)"
         }
         return text
     }
@@ -170,10 +226,10 @@ final class DuplexPlanner: @unchecked Sendable {
         let domain = labels.suffix(size).joined(separator: ".")
         let ownHost = host == domain || host == "www." + domain || host == "m." + domain
 
-        if scope.mentions(host) { return url }
-        if ownHost && scope.mentions(domain) { return url }
-        if ownHost, size == 2, ["com", "org"].contains(labels.last!), labels[labels.count - 2].count >= 3,
-           scope.mentions(labels[labels.count - 2]) {
+        if scope.tokens.contains(host) { return url }
+        if ownHost && scope.tokens.contains(domain) { return url }
+        let name = labels[labels.count - 2]
+        if ownHost, size == 2, ["com", "org"].contains(labels.last!), name.count >= 3, scope.tokens.contains(name) {
             return URL(string: "https://\(host)/")
         }
         return nil
@@ -214,7 +270,7 @@ final class DuplexPlanner: @unchecked Sendable {
         previous?.cancel()
         if stop {
             if previous != nil { hooks.finished("cancelled", "Stopped.") }
-            Task { _ = await hooks.step(AgentCall(tool: .stop, client: Self.client, session: session)) }
+            Task { _ = await hooks.step(AgentCall(tool: .stop, client: Self.client, session: session), Self.agentSettings) }
             return
         }
         let task = Task { [weak self] in
@@ -255,19 +311,22 @@ final class DuplexPlanner: @unchecked Sendable {
         show(.statusText("Working: \(request)"))
         let started = Date()
 
-        let front = await hooks.step(AgentCall(tool: .look, client: Self.client, session: session))
+        let front = await hooks.step(AgentCall(tool: .look, client: Self.client, session: session), Self.agentSettings)
         // The apps this request may work in: the one in front now, any the request names (whole words), Finder.
         let words = Self.wordForm(request)
-        var apps: Set<String> = ["finder"]
-        if !front.isError, let app = Self.appName(in: front.text) { apps.insert(Self.appKey(app)) }
-        let running = NSWorkspace.shared.runningApplications.compactMap(\.localizedName)
-        let installed = ((try? FileManager.default.contentsOfDirectory(atPath: "/Applications")) ?? [])
-            .filter { $0.hasSuffix(".app") }.map { ($0 as NSString).deletingPathExtension }
-        for app in running + installed where app.count >= 3 && words.contains(Self.wordForm(app)) {
-            apps.insert(Self.appKey(app))
+        var apps: [String: String] = ["com.apple.finder": "Finder"]
+        if !front.isError, let name = Self.appName(in: front.text) {
+            for id in Self.bundleIds(named: name) { apps[id] = name }
         }
-        let scope = Scope(words: words, apps: apps, tag: "screen-" + UUID().uuidString.prefix(8).lowercased())
-        let frontText = front.isError ? "ERROR: " + front.text : Self.screen(front.text, scope, required: true)
+        let names = NSWorkspace.shared.runningApplications.compactMap(\.localizedName)
+            + Self.installedApps().map { $0.deletingPathExtension().lastPathComponent }
+        for name in Set(names) where name.count >= 3 && words.contains(Self.wordForm(name)) {
+            for id in Self.bundleIds(named: name) { apps[id] = name }
+        }
+        var scope = Scope(words: words, tokens: Self.tokens(request), apps: apps,
+                          tag: "screen-" + UUID().uuidString.prefix(8).lowercased())
+        let frontText = front.isError ? "ERROR: " + Self.screen(front.text, scope, required: false)
+            : Self.screen(front.text, scope, required: true)
 
         guard Self.mayShareScreen() else { return finish("failed", "A password field became active, so I stopped.") }
         var messages: [[String: Any]] = [
@@ -311,7 +370,7 @@ final class DuplexPlanner: @unchecked Sendable {
                 let args = (try? JSONSerialization.jsonObject(with: Data(argsText.utf8))) as? [String: Any] ?? [:]
                 DuplexLog.line("planner", "step \(name)")
                 show(.statusText(Self.describe(name, args)))
-                let result = await perform(name, args, scope)
+                let result = await perform(name, args, &scope)
                 guard Self.mayShareScreen() else { return finish("failed", "A password field became active, so I stopped.") }
                 messages.append(["role": "tool", "tool_call_id": id, "content": Self.wrap(result, scope.tag)])
             }
@@ -326,19 +385,24 @@ final class DuplexPlanner: @unchecked Sendable {
     }
 
     /// One planner tool → Skyfall agent steps. Every result passes the scope check before the model sees it.
-    private func perform(_ name: String, _ args: [String: Any], _ scope: Scope) async -> String {
+    private func perform(_ name: String, _ args: [String: Any], _ scope: inout Scope) async -> String {
         func call(_ tool: AgentCall.Tool, _ fill: (inout AgentCall) -> Void = { _ in }) -> AgentCall {
             var c = AgentCall(tool: tool, client: Self.client, session: session)
             fill(&c)
             return c
         }
-        func run(_ calls: [AgentCall], required: Bool = false) async -> String {
+        let hooks = hooks
+        func run(_ calls: [AgentCall], _ scope: Scope, required: Bool = false) async -> String {
             var last = AgentReply("")
             for c in calls {
-                last = await hooks.step(c)
-                if last.isError { return "ERROR: " + last.text }
+                last = await hooks.step(c, scope.settings)
+                if last.isError { return "ERROR: " + Self.screen(last.text, scope, required: false) }
             }
             return Self.screen(last.text, scope, required: required)
+        }
+        /// A web page opens in the default browser, which then becomes part of the request.
+        func addBrowser() {
+            if let (id, name) = Self.defaultBrowser() { scope.apps[id] = name }
         }
         let str = { (key: String) in (args[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
         switch name {
@@ -346,11 +410,11 @@ final class DuplexPlanner: @unchecked Sendable {
             if let app = str("app"), !scope.allows(app: app) {
                 return "ERROR: \(app) isn't part of the user's request, so it wasn't read."
             }
-            return await run([call(.look) { $0.app = str("app"); $0.find = str("find") }], required: true)
+            return await run([call(.look) { $0.app = str("app"); $0.find = str("find") }], scope, required: true)
         case "click":
-            return await run([call(.click) { $0.id = str("id") }])
+            return await run([call(.click) { $0.id = str("id") }], scope)
         case "type":
-            return await run([call(.type) { $0.id = str("id"); $0.text = args["text"] as? String; $0.submit = args["submit"] as? Bool }])
+            return await run([call(.type) { $0.id = str("id"); $0.text = args["text"] as? String; $0.submit = args["submit"] as? Bool }], scope)
         case "press":
             var calls: [AgentCall] = []
             if let app = str("app") {
@@ -358,29 +422,31 @@ final class DuplexPlanner: @unchecked Sendable {
                 calls.append(call(.open) { $0.app = app })
             }
             calls.append(call(.press) { $0.keys = str("keys") })
-            return await run(calls)
+            return await run(calls, scope)
         case "scroll":
             return await run([call(.scroll) {
                 $0.id = str("id"); $0.direction = str("direction") ?? "down"; $0.amount = args["amount"] as? Int
-            }])
+            }], scope)
         case "open":
             if let text = str("url") {
                 guard let url = Self.address(text, scope) else {
                     return "ERROR: not opened. Only sites the user named may be opened; use search for anything else."
                 }
-                return await run([call(.open) { $0.url = url.absoluteString }])
+                addBrowser()
+                return await run([call(.open) { $0.url = url.absoluteString }], scope)
             }
             guard let app = str("app") else { return "ERROR: give app or url" }
             guard scope.allows(app: app) else { return "ERROR: only apps the user named may be opened; \(app) wasn't." }
-            return await run([call(.open) { $0.app = app }])
+            return await run([call(.open) { $0.app = app }], scope)
         case "search":
             guard let query = str("query"), let url = Self.searchURL(query) else { return "ERROR: give query" }
-            return await run([call(.open) { $0.url = url.absoluteString }])
+            addBrowser()
+            return await run([call(.open) { $0.url = url.absoluteString }], scope)
         case "open_folder":
             let keys = ["Downloads": "cmd+option+l", "Documents": "cmd+shift+o", "Desktop": "cmd+shift+d",
                         "Home": "cmd+shift+h", "Applications": "cmd+shift+a"][str("name") ?? ""]
             guard let keys else { return "ERROR: unknown folder" }
-            return await run([call(.open) { $0.app = "Finder" }, call(.press) { $0.keys = keys }])
+            return await run([call(.open) { $0.app = "Finder" }, call(.press) { $0.keys = keys }], scope)
         default:
             return "ERROR: unknown tool \(name)"
         }

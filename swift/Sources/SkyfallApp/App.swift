@@ -1417,8 +1417,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // is never loaded.
                 real.skipsLocalModel = true
                 let planner = DuplexPlanner(hooks: DuplexPlannerHooks(
-                    step: { [weak real] call in
-                        await real?.answer(call, settings: DuplexPlanner.agentSettings)
+                    step: { [weak real] call, settings in
+                        await real?.answer(call, settings: settings)
                             ?? AgentReply("Skyfall isn't ready.", isError: true)
                     },
                     started: { [weak voice] request in voice?.plannerStarted(request) },
