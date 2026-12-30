@@ -147,7 +147,7 @@ final class DuplexVoice: @unchecked Sendable {
             guard let self else { return }
             self.queue.async { self.finishSpeakingIfDone() }
         }
-        do { try audio.start() } catch { fail("The microphone didn't start: \(error.localizedDescription)") }
+        do { try audio.startKept() } catch { fail("The microphone didn't start: \(error.localizedDescription)") }
     }
 
     private func reconnect() {

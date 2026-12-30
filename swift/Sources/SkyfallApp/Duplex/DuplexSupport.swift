@@ -63,6 +63,68 @@ final class DuplexAudio: @unchecked Sendable {
     var gate: (@Sendable () -> Bool)?
     private var outstanding = 0
 
+    // Keeping it running: macOS stops an AVAudioEngine whenever the audio devices change (Bluetooth earbuds
+    // switching modes, another app taking the mic). Then it is rebuilt, and so is a mic that goes quiet.
+    private let state = NSLock()
+    private var lastBufferAt = Date()
+    private var keepRunning = false
+    private var restarting = false
+    private var watchdog: DispatchSourceTimer?
+    private var observer: NSObjectProtocol?
+    private let watchQueue = DispatchQueue(label: "skyfall.duplex.audio.watch")
+
+    /// Start, and keep it running until `stop()`.
+    func startKept() throws {
+        try start()
+        state.withLock { keepRunning = true; lastBufferAt = Date() }
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil
+        ) { [weak self] note in
+            guard let self, let changed = note.object as? AVAudioEngine,
+                  changed === self.state.withLock({ self.engine }) else { return }
+            self.watchQueue.async { self.restart("the audio devices changed") }
+        }
+        let timer = DispatchSource.makeTimerSource(queue: watchQueue)
+        timer.schedule(deadline: .now() + 2, repeating: 1)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let (keep, quiet) = self.state.withLock { (self.keepRunning, Date().timeIntervalSince(self.lastBufferAt)) }
+            if keep, quiet > 3 { self.restart("no microphone audio for \(Int(quiet)) s") }
+        }
+        timer.resume()
+        watchdog = timer
+    }
+
+    /// Rebuild the engine (on the watch queue). Speech that was playing is dropped and reported as played.
+    private func restart(_ reason: String) {
+        guard state.withLock({ keepRunning && !restarting }) else { return }
+        state.withLock { restarting = true }
+        defer { state.withLock { restarting = false; lastBufferAt = Date() } }
+        DuplexLog.line("audio", "audio stopped (\(reason)), restarting")
+        teardown()
+        queue.sync {
+            collected = []
+            if outstanding > 0 { outstanding = 0; onDrained?() }
+        }
+        do {
+            try start()
+        } catch {
+            DuplexLog.line("audio", "restart failed, trying again shortly: \(error.localizedDescription)")
+        }
+    }
+
+    private func teardown() {
+        state.withLock {
+            engine.inputNode.removeTap(onBus: 0)
+            player.stop()
+            engine.stop()
+            engine.reset()
+            engine = AVAudioEngine()
+            player = AVAudioPlayerNode()
+            buffersReceived = 0
+        }
+    }
+
     func start() throws {
         let bluetooth = Self.defaultInputIsBluetooth()
         let attempts: [Bool] = bluetooth ? [false, false] : [true, false, false]
@@ -81,11 +143,7 @@ final class DuplexAudio: @unchecked Sendable {
             } catch {
                 lastError = error
                 DuplexLog.line("audio", "audio start failed: \(error.localizedDescription)")
-                engine.inputNode.removeTap(onBus: 0)
-                engine.stop()
-                engine.reset()
-                engine = AVAudioEngine()
-                player = AVAudioPlayerNode()
+                teardown()
                 Thread.sleep(forTimeInterval: 0.3)
             }
         }
@@ -116,12 +174,20 @@ final class DuplexAudio: @unchecked Sendable {
     }
 
     func stop() {
-        engine.inputNode.removeTap(onBus: 0)
-        player.stop()
-        engine.stop()
+        state.withLock { keepRunning = false }
+        watchdog?.cancel()
+        watchdog = nil
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        state.withLock {
+            engine.inputNode.removeTap(onBus: 0)
+            player.stop()
+            engine.stop()
+        }
     }
 
     func play(_ samples: [Float]) {
+        let (engine, player) = state.withLock { (self.engine, self.player) }
         guard engine.isRunning, !samples.isEmpty,
               let buffer = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(samples.count))
         else { return }
@@ -142,6 +208,7 @@ final class DuplexAudio: @unchecked Sendable {
 
     private func receive(_ buffer: AVAudioPCMBuffer) {
         buffersReceived += 1
+        state.withLock { lastBufferAt = Date() }
         guard let channel = buffer.floatChannelData?[0] else { return }
         let count = Int(buffer.frameLength)
         var samples: [Float]

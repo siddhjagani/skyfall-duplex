@@ -88,9 +88,15 @@ final class DuplexPlanner: @unchecked Sendable {
 
     /// The person's own requests: no pictures and no local-model second opinion (that model isn't loaded in this
     /// build). Skyfall still asks once per app before acting there, and risky steps wait for the person's click.
-    static let agentSettings = AgentSettings(
-        isOn: true, access: .act, asksForEachApp: true, takesPictures: false, asksSecondOpinion: false
-    )
+    /// Asks once per app unless the person chose "Allow in all apps" or "Never ask" in Settings › Actions; the
+    /// request's own app list still limits which apps it can touch.
+    static var agentSettings: AgentSettings {
+        let policy = UserDefaults.standard.string(forKey: "skyfall.actingPolicy").flatMap(ActingPolicy.init(rawValue:))
+        return AgentSettings(
+            isOn: true, access: .act, asksForEachApp: !(policy?.actsEverywhere ?? false),
+            takesPictures: false, asksSecondOpinion: false
+        )
+    }
 
     /// One fail-closed rule for anything on screen leaving the Mac, the same as the voice path: Accessibility
     /// trusted, no macOS secure input, and no password field focused.
