@@ -102,6 +102,8 @@ final class DuplexPlanner: @unchecked Sendable {
         let words: String
         /// The request as said, lowercased, with runs of spaces made one.
         let said: String
+        /// The request as said, in the person's own casing, with runs of spaces made one.
+        let saidCased: String
         /// The request's literal tokens, lowercased, with hosts taken out of any addresses: "github.com"
         let tokens: Set<String>
         /// Apps by bundle id: the one in front when asked, the ones the request names, Finder, and the browser
@@ -114,6 +116,10 @@ final class DuplexPlanner: @unchecked Sendable {
         var idApps: [String: String] = [:]
         /// How many times this request typed into a browser (or an unknown field).
         var browserTypes = 0
+        /// How many keys this request pressed in a browser (or an unknown app).
+        var browserPresses = 0
+        /// The app the latest reply was about (nil when it couldn't be told).
+        var lastApp: String?
 
         static let unknownApp = "\u{0}unknown"
 
@@ -142,7 +148,11 @@ final class DuplexPlanner: @unchecked Sendable {
             let ids = apps.filter { DuplexPlanner.appKey($0.value) == DuplexPlanner.appKey(app) }.map(\.key)
             guard !ids.isEmpty else { return true }
             let browsers = DuplexPlanner.browserBundleIds()
-            return ids.contains { browsers.contains($0) }
+            guard !browsers.isEmpty else { return true }
+            // Web apps made by a browser (com.google.Chrome.app.…, com.apple.Safari.WebApp.…) count as the browser.
+            return ids.contains { id in
+                browsers.contains { id.caseInsensitiveCompare($0) == .orderedSame || id.lowercased().hasPrefix($0.lowercased() + ".") }
+            }
         }
 
         func allows(app: String) -> Bool { apps.values.contains { DuplexPlanner.appKey($0) == DuplexPlanner.appKey(app) } }
@@ -167,11 +177,22 @@ final class DuplexPlanner: @unchecked Sendable {
     }
 
     /// Text typed into a browser (or a field whose app isn't known) may carry data off to a site, so it must be a
-    /// phrase the person said, exactly as said. Sites go through `open`, which has its own check.
-    static func mayTypeInBrowser(_ text: String, _ scope: Scope) -> Bool {
+    /// phrase the person said, whole words, exactly. Returns that phrase as they said it, which is what gets typed.
+    /// Sites go through `open`, which has its own check.
+    static func ownWordsToType(_ text: String, _ scope: Scope) -> String? {
         let typed = collapsed(text)
-        return !typed.isEmpty && " \(scope.said) ".contains(" \(typed) ")
+        guard !typed.isEmpty else { return nil }
+        let padded = " \(scope.saidCased) "
+        guard let range = padded.range(of: " \(typed) ", options: [.caseInsensitive]) else { return nil }
+        return padded[range].trimmingCharacters(in: .whitespaces)
     }
+
+    /// Keys a browser (or an unknown app) may be sent: moving around and tabs, never characters or paste.
+    static let browserKeys: Set<String> = [
+        "return", "enter", "escape", "esc", "tab", "shift+tab", "up", "down", "left", "right", "space",
+        "pageup", "pagedown", "page up", "page down", "home", "end", "cmd+t", "cmd+w", "cmd+l", "cmd+r",
+        "cmd+[", "cmd+]", "cmd+shift+t", "cmd+up", "cmd+down", "cmd+left", "cmd+right", "ctrl+tab", "ctrl+shift+tab",
+    ]
 
     static func tokens(_ request: String) -> Set<String> {
         let trim = CharacterSet.punctuationCharacters.union(.symbols).union(.whitespacesAndNewlines)
@@ -396,11 +417,13 @@ final class DuplexPlanner: @unchecked Sendable {
         for name in Set(names) where name.count >= 3 && words.contains(Self.wordForm(name)) {
             for id in Self.bundleIds(named: name) { apps[id] = name }
         }
-        var scope = Scope(words: words, said: Self.collapsed(request), tokens: Self.tokens(request), apps: apps,
+        var scope = Scope(words: words, said: Self.collapsed(request),
+                          saidCased: request.split(whereSeparator: { $0.isWhitespace }).joined(separator: " "), tokens: Self.tokens(request), apps: apps,
                           tag: "screen-" + UUID().uuidString.prefix(8).lowercased())
         let frontText = front.isError ? "ERROR: " + Self.screen(front.text, scope, required: false)
             : Self.screen(front.text, scope, required: true)
         scope.learnIds(from: frontText)
+        scope.lastApp = Self.appName(in: frontText)
 
         guard Self.mayShareScreen() else { return finish("failed", "A password field became active, so I stopped.") }
         var messages: [[String: Any]] = [
@@ -446,6 +469,8 @@ final class DuplexPlanner: @unchecked Sendable {
                 show(.statusText(Self.describe(name, args)))
                 let result = await perform(name, args, &scope)
                 scope.learnIds(from: result)
+                if let app = Self.appName(in: result) { scope.lastApp = app }
+                else if result.contains("an app this agent may not use") || result.hasPrefix("(contents withheld") { scope.lastApp = nil }
                 guard Self.mayShareScreen() else { return finish("failed", "A password field became active, so I stopped.") }
                 messages.append(["role": "tool", "tool_call_id": id, "content": Self.wrap(result, scope.tag)])
             }
@@ -500,15 +525,27 @@ final class DuplexPlanner: @unchecked Sendable {
         case "type":
             let text = args["text"] as? String ?? ""
             let app = str("id").flatMap { scope.idApps[$0.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))] }
+            var toType = text
             if scope.isWebOrUnknown(app) {
-                guard Self.mayTypeInBrowser(text, scope) else {
+                guard let own = Self.ownWordsToType(text, scope) else {
                     return "ERROR: in a browser, type only a phrase the user said, exactly; use open for sites."
                 }
                 guard scope.browserTypes < 3 else { return "ERROR: that's enough typing in the browser for this request." }
                 scope.browserTypes += 1
+                toType = own
             }
-            return await run([call(.type) { $0.id = str("id"); $0.text = args["text"] as? String; $0.submit = args["submit"] as? Bool }], scope)
+            let typed = toType
+            return await run([call(.type) { $0.id = str("id"); $0.text = typed; $0.submit = args["submit"] as? Bool }], scope)
         case "press":
+            let target = str("app") ?? scope.lastApp
+            if scope.isWebOrUnknown(target) {
+                let keys = (str("keys") ?? "").lowercased().replacingOccurrences(of: " ", with: "")
+                guard Self.browserKeys.contains(keys) || Self.browserKeys.contains((str("keys") ?? "").lowercased()) else {
+                    return "ERROR: in a browser only keys for moving around and tabs may be pressed; use type for text."
+                }
+                guard scope.browserPresses < 20 else { return "ERROR: that's enough key presses in the browser for this request." }
+                scope.browserPresses += 1
+            }
             var calls: [AgentCall] = []
             if let app = str("app") {
                 guard scope.allows(app: app) else { return "ERROR: only apps the user named may be used; \(app) wasn't." }
