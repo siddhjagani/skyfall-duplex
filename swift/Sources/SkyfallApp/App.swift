@@ -1405,7 +1405,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         guard let real = self?.driver as? RealSession else { return }
                         if let text { real.replyStarted(text) } else { real.replyEnded() }
                     },
-                    show: { [weak self] event in self?.store.snapshot.apply(event) }
+                    show: { [weak self] event in self?.store.snapshot.apply(event) },
+                    mayListen: { [weak real] in real?.mayListenForDuplex ?? false }
                 ))
                 duplex = voice
                 voice.start()

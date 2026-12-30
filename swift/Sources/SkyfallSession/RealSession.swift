@@ -910,6 +910,18 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     /// with or without taking the Mac's own sound out.
     public func echoCancellationChanged() { inputDeviceChanged() }
 
+    /// Skyfall Duplex: whether the person lets the microphone be heard right now: Skyfall's microphone
+    /// is on, push-to-talk is held in that mode, and Skyfall is awake after its wake phrase in that mode.
+    /// Read from the session's own state (not the bar's), under the lock; anything unknown means no.
+    public var mayListenForDuplex: Bool {
+        withLock {
+            guard micEnabled else { return false }
+            if voiceSettings.holdToTalk && !holdToTalkPressed { return false }
+            if voiceSettings.activation == .wakePhrase && awakeUntilMs <= uptimeMs() { return false }
+            return true
+        }
+    }
+
     public func setHoldToTalkPressed(_ pressed: Bool) {
         guard voiceSettings.holdToTalk else { return }
         let changed = withLock { () -> Bool in

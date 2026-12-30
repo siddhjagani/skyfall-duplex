@@ -59,6 +59,8 @@ final class DuplexAudio: @unchecked Sendable {
     var onUnit: (@Sendable ([Float]) -> Void)?
     /// Called (on the audio queue) when every scheduled speech buffer has actually played.
     var onDrained: (@Sendable () -> Void)?
+    /// Asked for every captured buffer: false (or unset) turns it into silence before it is used.
+    var gate: (@Sendable () -> Bool)?
     private var outstanding = 0
 
     func start() throws {
@@ -160,6 +162,8 @@ final class DuplexAudio: @unchecked Sendable {
         } else {
             samples = Array(UnsafeBufferPointer(start: channel, count: count))
         }
+        // Decided now, at capture time: muted, push-to-talk not held, or a password field focused.
+        if gate?() != true { samples = [Float](repeating: 0, count: samples.count) }
         let ready = samples
         queue.async { [weak self] in
             guard let self else { return }

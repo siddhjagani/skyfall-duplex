@@ -15,6 +15,8 @@ struct DuplexHooks: Sendable {
     var speaking: @MainActor @Sendable (String?) -> Void
     /// Show something on Skyfall's bar.
     var show: @MainActor @Sendable (SessionEvent) -> Void
+    /// Skyfall's own answer to "may the microphone be heard now" (mute, push-to-talk, wake phrase).
+    var mayListen: @Sendable () -> Bool
 }
 
 /// MiniCPM-o 5.5 as Skyfall's real-time, full-duplex voice.
@@ -54,13 +56,10 @@ final class DuplexVoice: @unchecked Sendable {
     private var lastAction = ""
     private var lastRequest = ""
     private var lastHeard = ""
+    private var lastHeardAt = Date.distantPast
     private var turnEnded = true
-    // The person's microphone choices in Skyfall: muted, push-to-talk not held, or waiting for the wake
-    // phrase all mean MiniCPM-o gets silence too.
-    private var micMuted = true
-    private var holdToTalk = false
-    private var holding = false
-    private var awaitingPhrase = false
+    /// The running request is what the person just said (so its details may be repeated to the model).
+    private var currentSpoken = false
 
     init(hooks: DuplexHooks) { self.hooks = hooks }
 
@@ -107,6 +106,8 @@ final class DuplexVoice: @unchecked Sendable {
             guard let self else { return }
             self.queue.async { self.send(unit) }
         }
+        let hooks = hooks
+        audio.gate = { hooks.mayListen() && !SkyfallCore.focusedFieldIsSecure() }
         audio.onDrained = { [weak self] in
             guard let self else { return }
             self.queue.async { self.finishSpeakingIfDone() }
@@ -139,14 +140,9 @@ final class DuplexVoice: @unchecked Sendable {
 
     // MARK: Audio
 
-    private var listeningAllowed: Bool {
-        !micMuted && !awaitingPhrase && (!holdToTalk || holding)
-    }
-
-    private func send(_ input: [Float]) {
+    private func send(_ unit: [Float]) {
         guard ready, !stopped else { return }
-        // The protocol wants one unit every second; when Skyfall's microphone is muted it gets silence.
-        let unit = listeningAllowed ? input : [Float](repeating: 0, count: input.count)
+        // Already gated buffer by buffer at capture (DuplexAudio.gate); the protocol wants a unit each second.
         realtime.send(["type": "input.append",
                        "input": ["input_id": String(format: "u%06d", unitIndex), "audio_base64": DuplexRealtime.encode(unit)]])
         unitIndex += 1
@@ -228,29 +224,27 @@ final class DuplexVoice: @unchecked Sendable {
 
     private func observeOnQueue(_ event: SessionEvent) {
         switch event {
-        case .state(let state):
-            if state == .micMuted { micMuted = true } else if state == .listening { micMuted = false }
-        case .holdingToTalk(let held):
-            holdToTalk = true
-            holding = held
-        case .awaitsPhrase(let waiting):
-            awaitingPhrase = waiting
         case .transcriptFinal(let text):
             // Nothing said into a password field leaves the Mac.
             let words = SkyfallCore.redactIfSecureSpeech(text, spoken: true).trimmingCharacters(in: .whitespacesAndNewlines)
             lastHeard = words
+            lastHeardAt = Date()
             if !words.isEmpty { tell("[heard] \(words)") }
         case .requestStarted(_, let text):
             skyfallBusy = true
             lastAction = ""
-            // Only spoken requests are repeated to the model; typed or agent requests stay on the Mac.
-            let spokenRequest = !lastHeard.isEmpty && (text.localizedCaseInsensitiveContains(lastHeard)
-                || lastHeard.localizedCaseInsensitiveContains(text))
-            lastRequest = spokenRequest ? SkyfallCore.redactIfSecureSpeech(text, spoken: true) : "a typed request"
+            // Only a request that is exactly what the person just said is described to the model; typed
+            // and agent requests (and anything else) stay generic.
+            currentSpoken = Date().timeIntervalSince(lastHeardAt) < 8 && Self.normalized(text) == Self.normalized(lastHeard)
+            lastRequest = currentSpoken ? lastHeard : "a request"
             lastHeard = ""
             tell("[doing] \(lastRequest)")
+        case .requestedBy:
+            // A coding agent's step: never describe it.
+            currentSpoken = false
+            lastRequest = "a request"
         case .proposedAction(let action):
-            lastAction = Self.describe(action)
+            lastAction = currentSpoken ? Self.describe(action) : ""
         case .confirmRequest:
             tell("[confirm] Skyfall wants a yes or no before it does this: \(lastAction.isEmpty ? lastRequest : lastAction)")
         case .responseDone(let status):
@@ -265,6 +259,10 @@ final class DuplexVoice: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    static func normalized(_ text: String) -> String {
+        text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     static func describe(_ action: ProposedAction) -> String {
