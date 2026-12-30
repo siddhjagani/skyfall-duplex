@@ -100,6 +100,8 @@ final class DuplexPlanner: @unchecked Sendable {
     struct Scope: Sendable {
         /// The request as whole words: " open github and search "
         let words: String
+        /// The request as said, lowercased, with runs of spaces made one.
+        let said: String
         /// The request's literal tokens, lowercased, with hosts taken out of any addresses: "github.com"
         let tokens: Set<String>
         /// Apps by bundle id: the one in front when asked, the ones the request names, Finder, and the browser
@@ -107,6 +109,18 @@ final class DuplexPlanner: @unchecked Sendable {
         var apps: [String: String]
         /// This request's random marker around screen text, which a page can't guess.
         let tag: String
+        /// Which app each control id the planner was shown belongs to (Skyfall never reuses an id).
+        var idApps: [String: String] = [:]
+
+        /// Note the ids of a listing the planner was shown, with its app.
+        mutating func learnIds(from listing: String) {
+            guard let app = DuplexPlanner.appName(in: listing),
+                  let pattern = try? NSRegularExpression(pattern: #"\[(e[0-9]+)\]"#) else { return }
+            let range = NSRange(listing.startIndex..., in: listing)
+            for match in pattern.matches(in: listing, range: range) {
+                if let r = Range(match.range(at: 1), in: listing) { idApps[String(listing[r])] = app }
+            }
+        }
 
         func allows(app: String) -> Bool { apps.values.contains { DuplexPlanner.appKey($0) == DuplexPlanner.appKey(app) } }
 
@@ -115,6 +129,25 @@ final class DuplexPlanner: @unchecked Sendable {
             settings.setLimits(AgentLimits(apps: apps), for: DuplexPlanner.client)
             return settings
         }
+    }
+
+    static func collapsed(_ text: String) -> String {
+        text.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    /// Apps that open web pages, by name.
+    static func browserNames() -> Set<String> {
+        guard let probe = URL(string: "https://example.com") else { return [] }
+        var names = Set(NSWorkspace.shared.urlsForApplications(toOpen: probe).map { appKey($0.deletingPathExtension().lastPathComponent) })
+        if let (_, name) = defaultBrowser() { names.insert(appKey(name)) }
+        return names
+    }
+
+    /// Text typed into a browser (or a field whose app isn't known) may carry data off to a site, so it must be a
+    /// phrase the person said, exactly as said. Sites go through `open`, which has its own check.
+    static func mayTypeInBrowser(_ text: String, _ scope: Scope) -> Bool {
+        let typed = collapsed(text)
+        return !typed.isEmpty && scope.said.contains(typed)
     }
 
     static func tokens(_ request: String) -> Set<String> {
@@ -244,10 +277,12 @@ final class DuplexPlanner: @unchecked Sendable {
         return scope.words.contains(wordForm(browser))
     }
 
-    /// A search uses only words the person said, so screen text can't be carried off in it.
-    static func usesOwnWords(_ query: String, _ scope: Scope) -> Bool {
-        let words = wordForm(query).split(separator: " ")
-        return !words.isEmpty && words.allSatisfy { scope.words.contains(" \($0) ") }
+    /// A search is a phrase the person said, word for word, so screen text can't be carried off in it. Returns the
+    /// checked words, which are what the search is built from.
+    static func ownPhrase(_ query: String, _ scope: Scope) -> String? {
+        let phrase = wordForm(query)
+        guard phrase.count > 2, scope.words.contains(phrase) else { return nil }
+        return phrase.trimmingCharacters(in: .whitespaces)
     }
 
     static func searchURL(_ query: String) -> URL? {
@@ -338,10 +373,11 @@ final class DuplexPlanner: @unchecked Sendable {
         for name in Set(names) where name.count >= 3 && words.contains(Self.wordForm(name)) {
             for id in Self.bundleIds(named: name) { apps[id] = name }
         }
-        var scope = Scope(words: words, tokens: Self.tokens(request), apps: apps,
+        var scope = Scope(words: words, said: Self.collapsed(request), tokens: Self.tokens(request), apps: apps,
                           tag: "screen-" + UUID().uuidString.prefix(8).lowercased())
         let frontText = front.isError ? "ERROR: " + Self.screen(front.text, scope, required: false)
             : Self.screen(front.text, scope, required: true)
+        scope.learnIds(from: frontText)
 
         guard Self.mayShareScreen() else { return finish("failed", "A password field became active, so I stopped.") }
         var messages: [[String: Any]] = [
@@ -386,6 +422,7 @@ final class DuplexPlanner: @unchecked Sendable {
                 DuplexLog.line("planner", "step \(name)")
                 show(.statusText(Self.describe(name, args)))
                 let result = await perform(name, args, &scope)
+                scope.learnIds(from: result)
                 guard Self.mayShareScreen() else { return finish("failed", "A password field became active, so I stopped.") }
                 messages.append(["role": "tool", "tool_call_id": id, "content": Self.wrap(result, scope.tag)])
             }
@@ -438,6 +475,11 @@ final class DuplexPlanner: @unchecked Sendable {
         case "click":
             return await run([call(.click) { $0.id = str("id") }], scope)
         case "type":
+            let text = args["text"] as? String ?? ""
+            let app = str("id").flatMap { scope.idApps[$0.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))] }
+            if app.map({ Self.browserNames().contains(Self.appKey($0)) }) ?? true, !Self.mayTypeInBrowser(text, scope) {
+                return "ERROR: in a browser, type only the user's exact words (or a site they named); use open for sites."
+            }
             return await run([call(.type) { $0.id = str("id"); $0.text = args["text"] as? String; $0.submit = args["submit"] as? Bool }], scope)
         case "press":
             var calls: [AgentCall] = []
@@ -462,14 +504,14 @@ final class DuplexPlanner: @unchecked Sendable {
             guard scope.allows(app: app) else { return "ERROR: only apps the user named may be opened; \(app) wasn't." }
             return await run([call(.open) { $0.app = app }], scope)
         case "search":
-            guard let query = str("query"), let url = Self.searchURL(query) else { return "ERROR: give query" }
+            guard let query = str("query") else { return "ERROR: give query" }
             guard Self.asksForWeb(scope) else {
                 return "ERROR: the user didn't ask for a web search, so no search was opened."
             }
-            guard Self.usesOwnWords(query, scope) else {
-                return "ERROR: search only with the user's own words from the request."
+            guard let words = Self.ownPhrase(query, scope), let checked = Self.searchURL(words) else {
+                return "ERROR: search only with a phrase the user said, word for word."
             }
-            return await openPage(url)
+            return await openPage(checked)
         case "open_folder":
             let keys = ["Downloads": "cmd+option+l", "Documents": "cmd+shift+o", "Desktop": "cmd+shift+d",
                         "Home": "cmd+shift+h", "Applications": "cmd+shift+a"][str("name") ?? ""]
