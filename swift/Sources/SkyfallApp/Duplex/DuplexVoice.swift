@@ -62,6 +62,33 @@ final class DuplexVoice: @unchecked Sendable {
     private var turnEnded = true
     /// The running request is what the person just said (so its details may be repeated to the model).
     private var currentSpoken = false
+    /// When a password field or secure input was last seen (shared by the audio and transcript paths).
+    private let secureLock = NSLock()
+    private var lastSecureAt = Date.distantPast
+
+    /// One fail-closed rule for anything spoken leaving the Mac (audio and transcripts): Accessibility must
+    /// be trusted, macOS secure input off (it is on while any password field or prompt has focus, also ones
+    /// Accessibility can't see), and the focused field not a password field.
+    static func mayShareSpeech() -> Bool {
+        AXIsProcessTrusted() && !IsSecureEventInputEnabled() && !SkyfallCore.focusedFieldIsSecure()
+    }
+
+    private func noteSecure() {
+        secureLock.lock()
+        lastSecureAt = Date()
+        secureLock.unlock()
+    }
+
+    /// Withhold speech that could overlap a password moment: secure now, or in the last 10 s.
+    private var speechMayBeShared: Bool {
+        guard Self.mayShareSpeech() else {
+            noteSecure()
+            return false
+        }
+        secureLock.lock()
+        defer { secureLock.unlock() }
+        return Date().timeIntervalSince(lastSecureAt) > 10
+    }
 
     init(hooks: DuplexHooks) { self.hooks = hooks }
 
@@ -109,10 +136,13 @@ final class DuplexVoice: @unchecked Sendable {
             self.queue.async { self.send(unit) }
         }
         let hooks = hooks
-        // Fail closed for raw audio: no Accessibility (the focus can't be read) or macOS secure input (on
-        // while any password field or prompt has focus, also ones Accessibility can't see) means silence.
-        audio.gate = {
-            hooks.mayListen() && AXIsProcessTrusted() && !IsSecureEventInputEnabled() && !SkyfallCore.focusedFieldIsSecure()
+        audio.gate = { [weak self] in
+            guard hooks.mayListen() else { return false }
+            guard Self.mayShareSpeech() else {
+                self?.noteSecure()
+                return false
+            }
+            return true
         }
         audio.onDrained = { [weak self] in
             guard let self else { return }
@@ -231,7 +261,11 @@ final class DuplexVoice: @unchecked Sendable {
     private func observeOnQueue(_ event: SessionEvent) {
         switch event {
         case .transcriptFinal(let text):
-            // Nothing said into a password field leaves the Mac.
+            // Same fail-closed rule as the audio: nothing said around a password field leaves the Mac.
+            guard speechMayBeShared else {
+                lastHeard = ""
+                break
+            }
             let words = SkyfallCore.redactIfSecureSpeech(text, spoken: true).trimmingCharacters(in: .whitespacesAndNewlines)
             lastHeard = words
             lastHeardAt = Date()
