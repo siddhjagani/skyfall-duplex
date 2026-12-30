@@ -1427,6 +1427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ))
                 self.planner = planner
                 real.externalRequestHandler = { [weak planner] text in planner?.handle(text) }
+                real.onStopRequested = { [weak planner] in planner?.cancel() }
             }
         }
         let newSession = SkyfallSession(driver: newDriver)

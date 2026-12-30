@@ -754,6 +754,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     }
 
     public func cancelCurrentRequest() {
+        // Skyfall Duplex: every stop (Esc, the stop button, a global stop) also stops its planner.
+        onStopRequested?()
         let running = withLock { () -> ActiveRequest? in
             nextRequest = nil
             return requestStopLocked()
@@ -2193,6 +2195,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     public var externalRequestHandler: (@Sendable (String) -> Void)?
     /// Skyfall Duplex: set before `start()`. Never load the local language model.
     public var skipsLocalModel = false
+    /// Skyfall Duplex: called on every stop the person makes (Esc, the stop button, a global stop).
+    public var onStopRequested: (@Sendable () -> Void)?
 
     /// The step of a coding agent. False when another request is running.
     func submit(_ agent: AgentTask) -> Bool {
