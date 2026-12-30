@@ -50,6 +50,8 @@ final class VoiceHealth {
     ) -> [String] {
         // Apple SpeechAnalyzer ships with the OS; nothing to download.
         guard engine != .appleSpeechAnalyzer else { return [] }
+        // TinyASR ships inside the app.
+        if engine == .tinyASR { return TinyASREngine.modelsPresent() ? [] : ["TinyASR"] }
         var missing: [String] = []
         if sherpaLibraryPath(modelsRoot: modelsRoot) == nil {
             missing.append(l10n.string("voice.runtime", table: .app))
@@ -69,6 +71,9 @@ final class VoiceHealth {
             }
         case .appleSpeechAnalyzer:
             break
+        case .tinyASR:
+            if !TinyASREngine.modelsPresent() { missing.append("TinyASR") }
+            return missing
         }
         let vad = modelsRoot.appendingPathComponent("voice/silero_vad_v5.onnx")
         if !FileManager.default.fileExists(atPath: vad.path) {

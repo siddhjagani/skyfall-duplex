@@ -30,3 +30,5 @@
 # Agent skills installed locally by the skills CLI
 /.agents/
 /skills-lock.json
+
+swift/Vendor/tinyasr/

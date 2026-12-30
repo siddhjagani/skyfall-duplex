@@ -30,6 +30,15 @@ let package = Package(
         // real structs for SkyfallVoice's dlopen'd function table.
         // Header-only; the dylib itself is loaded at runtime.
         .target(name: "CSherpaOnnx", publicHeadersPath: "include"),
+        // Skyfall Duplex: TinyASR (Apache-2.0) speech recognition, a static library built in CI into
+        // Vendor/tinyasr/libtinyasr.a.
+        .target(
+            name: "CTinyASR", publicHeadersPath: "include",
+            linkerSettings: [
+                .unsafeFlags(["-L", Context.packageDirectory + "/Vendor/tinyasr"]),
+                .linkedLibrary("tinyasr"),
+            ]
+        ),
         // sizeof/offsetof probe for the layout unit tests (see
         // SherpaStructTests).
         .target(name: "SherpaLayoutProbe", dependencies: ["CSherpaOnnx"]),
@@ -48,7 +57,7 @@ let package = Package(
         // skyfall-voice-bench dlopen's sherpa-onnx at runtime like
         // SkyfallLiteRT does.
         .target(name: "SkyfallVoice", dependencies: [
-            "SkyfallCore", "CSherpaOnnx", .product(name: "AEC3", package: "swift-aec3"),
+            "SkyfallCore", "CSherpaOnnx", "CTinyASR", .product(name: "AEC3", package: "swift-aec3"),
         ]),
         .executableTarget(
             name: "skyfall-voice-bench",

@@ -492,3 +492,6 @@
 "shortcuts.control" = "⌃空格键";
 "shortcuts.controlShift" = "⌃⇧空格键";
 "shortcuts.unavailable" = "Skyfall 无法使用输入请求的快捷键";
+
+"voice.tinyasr" = "TinyASR";
+"voice.tinyasr.detail" = "Tiny and accurate · ~100 MB of memory, included with the app";

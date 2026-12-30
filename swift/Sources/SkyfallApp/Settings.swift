@@ -950,6 +950,7 @@ extension VoiceEngineKind {
         case .qwen3ASR: "models.qwen3"
         case .peelListen: "models.peel"
         case .appleSpeechAnalyzer: "voice.apple"
+        case .tinyASR: "voice.tinyasr"
         }
         return l10n.string(key, table: .settings)
     }
@@ -960,6 +961,7 @@ extension VoiceEngineKind {
         case .qwen3ASR: "voice.qwen3ASR.detail"
         case .peelListen: "voice.peelListen.detail"
         case .appleSpeechAnalyzer: "voice.apple.detail"
+        case .tinyASR: "voice.tinyasr.detail"
         }
         return l10n.string(key, table: .settings)
     }

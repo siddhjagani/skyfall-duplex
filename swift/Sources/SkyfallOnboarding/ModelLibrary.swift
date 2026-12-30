@@ -125,7 +125,7 @@ extension OnboardingController {
 
     /// True when the engine can listen now: its files are here, or it is part of macOS.
     public func isReady(_ engine: VoiceEngineKind) -> Bool {
-        engine == .appleSpeechAnalyzer || package(of: engine).map(hasAllFiles) == true
+        engine == .appleSpeechAnalyzer || engine == .tinyASR || package(of: engine).map(hasAllFiles) == true
     }
 
     /// The speech engine to use when `chosen` has no model on this Mac and

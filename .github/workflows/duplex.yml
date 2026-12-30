@@ -20,6 +20,27 @@ jobs:
       - name: Fetch the pinned runtime
         run: scripts/fetch_runtime.sh
 
+      - name: Build TinyASR (pinned) and fetch its English model
+        run: |
+          set -euo pipefail
+          rev=c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          hf=0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239
+          command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; }
+          export PATH="$HOME/.cargo/bin:$PATH"
+          src="$RUNNER_TEMP/tinyasr"
+          git init -q "$src" && cd "$src"
+          git remote add origin https://github.com/dkaraush/tinyasr.git
+          git sparse-checkout set --no-cone /src/ /include/ /Cargo.toml /Cargo.lock /LICENSE
+          git fetch -q --depth 1 --filter=blob:none origin "$rev" && git checkout -q FETCH_HEAD
+          cargo build --release --features c-api
+          vendor="$GITHUB_WORKSPACE/swift/Vendor/tinyasr"
+          mkdir -p "$vendor/models"
+          cp target/release/libtinyasr.a LICENSE "$vendor/"
+          for f in en-es-it-pt.tzf silero_vad.onnx; do
+            curl -fsSL "https://huggingface.co/TelegramMessenger/TinyASR/resolve/$hf/models/$f.gz" | gunzip > "$vendor/models/$f"
+          done
+          ls -la "$vendor" "$vendor/models"
+
       - name: Build the app
         run: scripts/build_app.sh --release
 

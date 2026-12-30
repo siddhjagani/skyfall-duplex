@@ -145,7 +145,7 @@ public final class OnboardingController {
                 result += lock.qwen3ASRStack
             case .peelListen:
                 result += lock.peelListenStack
-            case .appleSpeechAnalyzer:
+            case .appleSpeechAnalyzer, .tinyASR:
                 break
             }
         }

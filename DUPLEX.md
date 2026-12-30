@@ -32,3 +32,9 @@ The planner's API key lives in the macOS Keychain (never in a file):
 
 The MiniCPM-o engine runs separately (llama.cpp-omni with LES 2.0 plus a semantic-v5 gateway).
 Builds: GitHub Actions on the public `xcode-27` runner (`.github/workflows/duplex.yml`).
+
+## Speech recognition: TinyASR
+
+Skyfall Duplex adds TinyASR (github.com/dkaraush/tinyasr, Apache-2.0) as a speech engine: the English
+model (~32 MB, ~100 MB of memory) ships inside the app. CI builds the pinned library and fetches the model.
+Select it with `defaults write io.github.siddhjagani.skyfall-duplex skyfall.voiceEngine tinyASR`.

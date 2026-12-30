@@ -1367,6 +1367,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
             return "voice stack unavailable (sherpa-onnx dylib, Peel Listen model or Silero VAD missing)"
         case .appleSpeechAnalyzer:
             return "Apple speech unavailable (\(error))"
+        case .tinyASR:
+            return "TinyASR unavailable (\(error))"
         }
     }
 
@@ -1866,7 +1868,7 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
             let tree = try? self.treeFreshness.liveTree(frontPid: target.pid, excludePid: self.ownPid)
             self.withLock { self.prefetchingTree = false }
             if let elements = tree?.tree.elements {
-                if voiceEngineKind == .appleSpeechAnalyzer { screenWords.note(Self.screenWords(of: elements, in: target)) }
+                if (voiceEngineKind == .appleSpeechAnalyzer || voiceEngineKind == .tinyASR) { screenWords.note(Self.screenWords(of: elements, in: target)) }
                 self.prefill(elements, target: target)
             }
         }
@@ -1882,7 +1884,7 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
 
     /// Follow the front app and window. Only Apple's recognizer takes hints.
     private func watchScreenWords() {
-        guard voiceEngineKind == .appleSpeechAnalyzer, treeFileOverride == nil, screenProbeOverride == nil else { return }
+        guard voiceEngineKind == .appleSpeechAnalyzer || voiceEngineKind == .tinyASR, treeFileOverride == nil, screenProbeOverride == nil else { return }
         screenWords.start(ownPid: pid_t(ownPid))
         treeFreshness.onWindowChange = { [weak self] in self?.screenWords.refresh() }
         screenWords.refresh()
@@ -1891,7 +1893,7 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     /// Whether the screen may be read with nothing said yet: only while what is
     /// said next would be a request, and not while one is running.
     private func mayReadScreenWords() -> Bool {
-        guard voiceEngineKind == .appleSpeechAnalyzer, treeFileOverride == nil, screenProbeOverride == nil else { return false }
+        guard voiceEngineKind == .appleSpeechAnalyzer || voiceEngineKind == .tinyASR, treeFileOverride == nil, screenProbeOverride == nil else { return false }
         let activation = voiceSettings.activation
         return withLock {
             guard micEnabled, mic != nil, request == nil else { return false }

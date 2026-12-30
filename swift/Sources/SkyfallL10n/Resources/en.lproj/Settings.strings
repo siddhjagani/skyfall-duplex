@@ -492,3 +492,6 @@
 "shortcuts.control" = "⌃Space";
 "shortcuts.controlShift" = "⌃⇧Space";
 "shortcuts.unavailable" = "Skyfall: the shortcut for typing a request is not available";
+
+"voice.tinyasr" = "TinyASR";
+"voice.tinyasr.detail" = "Tiny and accurate · ~100 MB of memory, included with the app";

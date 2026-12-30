@@ -173,7 +173,7 @@ public final class UnifiedVoiceSession {
     private var pauseToDecode = false
 
     // Apple state (SpeechAnalyzer)
-    private var appleEngine: AppleSpeechEngine?
+    private var appleEngine: (any StreamingRecognizer)?
     private var screenHints: [String] = []
     private var appleSpeaking = false
     private var appleSpeechStart = 0
@@ -252,8 +252,8 @@ public final class UnifiedVoiceSession {
             let decoder = SherpaDecoder(loaded)
             parakeetEngine = SegmentedEngine(segmenter: loaded.segmenter) { try await decoder.decode($0) }
 
-        case .appleSpeechAnalyzer:
-            let engine = Self.makeAppleEngine()
+        case .appleSpeechAnalyzer, .tinyASR:
+            let engine = Self.makeAppleEngine(kind: kind)
             if !screenHints.isEmpty { engine.updateScreenHints(screenHints) }
             appleEngine = engine
             do {
@@ -267,11 +267,11 @@ public final class UnifiedVoiceSession {
         started = true
     }
 
-    private static func makeAppleEngine() -> AppleSpeechEngine {
-        AppleSpeechEngine(
-            language: VoiceSettings().speechLanguage,
-            hints: AppIndex.shared.spokenNames(limit: AppleSpeechEngine.maxHints)
-        )
+    private static func makeAppleEngine(kind: VoiceEngineKind) -> any StreamingRecognizer {
+        let language = VoiceSettings().speechLanguage
+        let hints = AppIndex.shared.spokenNames(limit: AppleSpeechEngine.maxHints)
+        if kind == .tinyASR { return TinyASREngine(language: language, hints: hints) }
+        return AppleSpeechEngine(language: language, hints: hints)
     }
 
     /// Update contextual speech recognition hints with visible foreground screen terms.
@@ -287,7 +287,7 @@ public final class UnifiedVoiceSession {
         case .parakeet, .qwen3ASR, .peelListen:
             flushParakeet()
             await decodeTail?.value
-        case .appleSpeechAnalyzer:
+        case .appleSpeechAnalyzer, .tinyASR:
             await flushApple()
         }
     }
@@ -317,11 +317,11 @@ public final class UnifiedVoiceSession {
         switch kind {
         case .parakeet, .qwen3ASR, .peelListen:
             parakeetEngine?.segmenter.reset()
-        case .appleSpeechAnalyzer:
+        case .appleSpeechAnalyzer, .tinyASR:
             consumersTask?.cancel()
             consumersTask = nil
             appleEngine?.stop()
-            let engine = Self.makeAppleEngine()
+            let engine = Self.makeAppleEngine(kind: kind)
             if !screenHints.isEmpty { engine.updateScreenHints(screenHints) }
             appleEngine = engine
             do {
@@ -358,7 +358,7 @@ public final class UnifiedVoiceSession {
         switch kind {
         case .parakeet, .qwen3ASR, .peelListen:
             acceptParakeet(item.sound)
-        case .appleSpeechAnalyzer:
+        case .appleSpeechAnalyzer, .tinyASR:
             // One sound decides and is written down here: the voice alone would bring words of a video along.
             acceptApple(item.sound.judged)
         }
@@ -490,7 +490,7 @@ public final class UnifiedVoiceSession {
         audioSamplesProcessed += samples.count
     }
 
-    private func startAppleConsumers(engine: AppleSpeechEngine) {
+    private func startAppleConsumers(engine: any StreamingRecognizer) {
         consumersTask?.cancel()
         consumersTask = Task { [weak self] in
             guard let self else { return }
@@ -500,7 +500,7 @@ public final class UnifiedVoiceSession {
         }
     }
 
-    private func consumeAppleVAD(engine: AppleSpeechEngine) async {
+    private func consumeAppleVAD(engine: any StreamingRecognizer) async {
         do {
             for try await activity in engine.voiceActivity {
                 switch activity {
@@ -527,7 +527,7 @@ public final class UnifiedVoiceSession {
         }
     }
 
-    private func consumeAppleTranscripts(engine: AppleSpeechEngine) async {
+    private func consumeAppleTranscripts(engine: any StreamingRecognizer) async {
         do {
             for try await result in engine.results {
                 appleTranscriptEvents += 1

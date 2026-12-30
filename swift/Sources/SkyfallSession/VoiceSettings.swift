@@ -22,6 +22,8 @@ public enum VoiceEngineKind: String, Sendable, CaseIterable {
     case peelListen
     /// Apple's on-device SpeechAnalyzer + DictationTranscriber.
     case appleSpeechAnalyzer
+    /// Skyfall Duplex: TinyASR int4 Zipformer (~32 MB, ~100 MB of memory), shipped in the app.
+    case tinyASR
 
     public var displayName: String {
         switch self {
@@ -29,6 +31,7 @@ public enum VoiceEngineKind: String, Sendable, CaseIterable {
         case .qwen3ASR: return "Qwen3-ASR 0.6B int8"
         case .peelListen: return "Peel Listen 1 int8"
         case .appleSpeechAnalyzer: return "Apple SpeechAnalyzer"
+        case .tinyASR: return "TinyASR"
         }
     }
 
@@ -38,6 +41,7 @@ public enum VoiceEngineKind: String, Sendable, CaseIterable {
         case .qwen3ASR: return "Mandarin, English and mixed speech · needs a download"
         case .peelListen: return "English only · small and fast, needs a download"
         case .appleSpeechAnalyzer: return "Best at the names of your apps · on this Mac, no extra model"
+        case .tinyASR: return "Tiny and accurate · ~100 MB of memory, included with the app"
         }
     }
 }

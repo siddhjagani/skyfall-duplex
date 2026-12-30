@@ -117,6 +117,12 @@ cp "$onnxruntime_dylib" "$app/Contents/Frameworks/libonnxruntime.dylib"
 cp "$icon" "$app/Contents/Resources/AppIcon.icns"
 cp "$root/config/models.lock" "$app/Contents/Resources/models.lock"
 cp "$root/keymap.json" "$app/Contents/Resources/keymap.json"
+# Skyfall Duplex: TinyASR's English model and voice detector (fetched in CI into swift/Vendor/tinyasr/models).
+if [ -d "$root/swift/Vendor/tinyasr/models" ]; then
+	mkdir -p "$app/Contents/Resources/tinyasr"
+	cp "$root/swift/Vendor/tinyasr/models/"* "$app/Contents/Resources/tinyasr/"
+	cp "$root/swift/Vendor/tinyasr/LICENSE" "$app/Contents/Resources/tinyasr/LICENSE" 2>/dev/null || true
+fi
 
 # SwiftPM resource bundles (e.g. skyfall_SkyfallOnboarding.bundle, which
 # holds the onboarding welcome-screen icon mark). Bundle.module resolves
