@@ -4,6 +4,10 @@ import Combine
 import SkyfallL10n
 import SwiftUI
 
+/// This build is the Skyfall Duplex fork (MiniCPM-o voice): never offer upstream updates,
+/// which would replace it with upstream Skyfall.
+let isSkyfallDuplexFork = true
+
 // ---------------------------------------------------------------------------
 // Updates — a newer version on GitHub, offered in a small window
 //
@@ -33,8 +37,6 @@ final class UpdateModel: ObservableObject {
 
     nonisolated static let repository = (owner: "PycKamil", name: "skyfall")
     static let checksKey = "skyfall.checksForUpdates"
-    /// This build is the Skyfall Duplex fork (MiniCPM-o voice): never offer upstream updates.
-    nonisolated static let isDuplexFork = true
 
     @Published private(set) var state: State = .idle
     /// The version on offer, also after l10n.string("update.later", table: .settings).
@@ -83,7 +85,7 @@ final class UpdateModel: ObservableObject {
     /// found: being offline is nothing to tell anybody.
     func check(quietly: Bool = false) async {
         // Skyfall Duplex is a fork: updating would replace it with upstream Skyfall.
-        guard !Self.isDuplexFork else { return }
+        guard !isSkyfallDuplexFork else { return }
         guard !isBusy else { return }
         if !quietly { state = .checking }
         do {
@@ -212,7 +214,7 @@ final class UpdateController {
 
     /// Soon after launch, then once a day.
     func startAutomaticChecks(isIdle: @escaping @MainActor () -> Bool) {
-        guard !Self.isDuplexFork else { return }
+        guard !isSkyfallDuplexFork else { return }
         checks = Task { [weak self] in
             var last: Date?
             try? await Task.sleep(for: .seconds(10))
