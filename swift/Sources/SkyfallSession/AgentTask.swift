@@ -312,6 +312,11 @@ extension RealSession {
     private func step(for call: AgentCall, settings: AgentSettings, memory: AgentMemory) async throws -> AgentTask {
         let front = await agentTarget()
         let limits = settings.limits(for: call.client, last: call.lastClient)
+        // Skyfall Duplex: the step goes only to the app its caller checked.
+        if let expected = call.expectedBundleId,
+           bundleIdentifier(pid: front.pid)?.lowercased() != expected.lowercased() {
+            throw Refusal("The app in front changed. `look` again before you go on.")
+        }
         func inFront(_ place: AgentMemory.Place) throws {
             guard place.pid == front.pid else {
                 throw Refusal("\(place.app) is not in front, \(mayName(front.appName, pid: front.pid, to: limits) ? front.appName : "another app") is. Use `open` to go to \(place.app).")

@@ -527,7 +527,10 @@ final class DuplexPlanner: @unchecked Sendable {
             let text = args["text"] as? String ?? ""
             let app = str("id").flatMap { scope.idApps[$0.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))] }
             var toType = text
-            let front = await hooks.frontApp()
+            // The app the text will go to, asked of Skyfall once; Skyfall refuses the step if another is in front.
+            guard let front = await hooks.frontApp() else {
+                return "ERROR: couldn't tell which app is in front, so nothing was typed."
+            }
             if scope.isWebOrUnknown(app) || Self.isWebOrUnknown(bundleId: front) {
                 guard let own = Self.ownWordsToType(text, scope) else {
                     return "ERROR: in a browser, type only a phrase the user said, exactly; use open for sites."
@@ -537,15 +540,27 @@ final class DuplexPlanner: @unchecked Sendable {
                 toType = own
             }
             let typed = toType
-            return await run([call(.type) { $0.id = str("id"); $0.text = typed; $0.submit = args["submit"] as? Bool }], scope)
+            return await run([call(.type) { $0.id = str("id"); $0.text = typed; $0.expectedBundleId = front; $0.submit = args["submit"] as? Bool }], scope)
         case "press":
+            // The app the key will go to: the named app once it is in front, else the front app. Read once from
+            // Skyfall and passed with the key, so Skyfall refuses it if another app is in front by then.
+            let expected: String
             if let app = str("app") {
                 guard scope.allows(app: app) else { return "ERROR: only apps the user named may be used; \(app) wasn't." }
                 let opened = await hooks.step(call(.open) { $0.app = app }, scope.settings)
                 if opened.isError { return "ERROR: " + Self.screen(opened.text, scope, required: false) }
+                let ids = scope.apps.filter { Self.appKey($0.value) == Self.appKey(app) }.map { $0.key.lowercased() }
+                guard let front = await hooks.frontApp(), ids.contains(front.lowercased()) else {
+                    return "ERROR: \(app) didn't come to the front, so no key was pressed."
+                }
+                expected = front
+            } else {
+                guard let front = await hooks.frontApp() else {
+                    return "ERROR: couldn't tell which app is in front, so no key was pressed."
+                }
+                expected = front
             }
-            // Checked against the app the key will actually go to, asked of Skyfall right before pressing.
-            if Self.isWebOrUnknown(bundleId: await hooks.frontApp()) {
+            if Self.isWebOrUnknown(bundleId: expected) {
                 let keys = (str("keys") ?? "").lowercased()
                 guard Self.browserKeys.contains(keys) || Self.browserKeys.contains(keys.replacingOccurrences(of: " ", with: "")) else {
                     return "ERROR: in a browser only keys for moving around and tabs may be pressed; use type for text."
@@ -553,7 +568,7 @@ final class DuplexPlanner: @unchecked Sendable {
                 guard scope.browserPresses < 20 else { return "ERROR: that's enough key presses in the browser for this request." }
                 scope.browserPresses += 1
             }
-            return await run([call(.press) { $0.keys = str("keys") }], scope)
+            return await run([call(.press) { $0.keys = str("keys"); $0.expectedBundleId = expected }], scope)
         case "scroll":
             return await run([call(.scroll) {
                 $0.id = str("id"); $0.direction = str("direction") ?? "down"; $0.amount = args["amount"] as? Int
@@ -581,7 +596,12 @@ final class DuplexPlanner: @unchecked Sendable {
             let keys = ["Downloads": "cmd+option+l", "Documents": "cmd+shift+o", "Desktop": "cmd+shift+d",
                         "Home": "cmd+shift+h", "Applications": "cmd+shift+a"][str("name") ?? ""]
             guard let keys else { return "ERROR: unknown folder" }
-            return await run([call(.open) { $0.app = "Finder" }, call(.press) { $0.keys = keys }], scope)
+            let opened = await hooks.step(call(.open) { $0.app = "Finder" }, scope.settings)
+            if opened.isError { return "ERROR: " + Self.screen(opened.text, scope, required: false) }
+            guard await hooks.frontApp()?.lowercased() == "com.apple.finder" else {
+                return "ERROR: Finder didn't come to the front, so the folder wasn't opened."
+            }
+            return await run([call(.press) { $0.keys = keys; $0.expectedBundleId = "com.apple.finder" }], scope)
         default:
             return "ERROR: unknown tool \(name)"
         }

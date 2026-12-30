@@ -25,6 +25,9 @@ public struct AgentCall: Codable, Sendable, Equatable {
     public var tool: Tool
     /// What the agent calls itself. Shown to the person; proves nothing.
     public var client: String
+    /// Skyfall Duplex: refuse the step unless the app with this bundle id is the one in front when it runs. It can
+    /// only make a step be refused, never allow more.
+    public var expectedBundleId: String?
     /// In a call that came without a name: the last one this relay heard. Its
     /// limits hold as well, and it is good for nothing else.
     public var lastClient: String?
