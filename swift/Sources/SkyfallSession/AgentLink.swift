@@ -77,6 +77,9 @@ public struct AgentReply: Codable, Sendable, Equatable {
     public var picture: Data?
     /// What was asked for, for the person's list. Stays in the app.
     public var what: String?
+    /// Skyfall Duplex: true only when the step was really carried out (not refused, declined or only shown).
+    /// Stays in the app.
+    public var performed = false
 
     private enum CodingKeys: String, CodingKey { case text, isError, picture }
 

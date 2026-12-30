@@ -235,13 +235,19 @@ final class DuplexPlanner: @unchecked Sendable {
         return nil
     }
 
-    /// Whether the request is for the web: it says so, or names the browser.
+    /// Whether the request is plainly for the web: it names a search engine, the web, or the browser. A bare
+    /// "search" or "look up" doesn't count (it may mean searching in an app).
     static func asksForWeb(_ scope: Scope) -> Bool {
-        let cues = ["search", "google", "bing", "look up", "lookup", "web", "online", "internet", "browse", "browser",
-                    "website", "site"]
+        let cues = ["google", "bing", "duckduckgo", "the web", "web search", "online", "internet", "browser", "website"]
         if cues.contains(where: { scope.words.contains(wordForm($0)) }) { return true }
         guard let (_, browser) = defaultBrowser() else { return false }
         return scope.words.contains(wordForm(browser))
+    }
+
+    /// A search uses only words the person said, so screen text can't be carried off in it.
+    static func usesOwnWords(_ query: String, _ scope: Scope) -> Bool {
+        let words = wordForm(query).split(separator: " ")
+        return !words.isEmpty && words.allSatisfy { scope.words.contains(" \($0) ") }
     }
 
     static func searchURL(_ query: String) -> URL? {
@@ -415,7 +421,10 @@ final class DuplexPlanner: @unchecked Sendable {
             var trial = scope
             if let (id, name) = Self.defaultBrowser() { trial.apps[id] = name }
             let reply = await hooks.step(call(.open) { $0.url = url.absoluteString }, trial.settings)
-            if reply.isError { return "ERROR: " + Self.screen(reply.text, scope, required: false) }
+            // Only on proof the page opened (not refused, declined or only shown to the person).
+            guard !reply.isError, reply.performed else {
+                return "ERROR: " + Self.screen(reply.text, scope, required: false)
+            }
             scope = trial
             return Self.screen(reply.text, scope, required: false)
         }
@@ -455,7 +464,10 @@ final class DuplexPlanner: @unchecked Sendable {
         case "search":
             guard let query = str("query"), let url = Self.searchURL(query) else { return "ERROR: give query" }
             guard Self.asksForWeb(scope) else {
-                return "ERROR: the user didn't ask for a web search or page, so no search was opened."
+                return "ERROR: the user didn't ask for a web search, so no search was opened."
+            }
+            guard Self.usesOwnWords(query, scope) else {
+                return "ERROR: search only with the user's own words from the request."
             }
             return await openPage(url)
         case "open_folder":

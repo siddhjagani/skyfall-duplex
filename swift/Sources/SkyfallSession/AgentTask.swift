@@ -202,7 +202,9 @@ final class AgentTask: @unchecked Sendable {
             }
             if parts.isEmpty { parts.append("Nothing was done.") }
             if personClicked { parts.append(Self.personClickedNotice) }
-            return AgentReply(parts.joined(separator: "\n"), isError: response != .completed || refused)
+            var reply = AgentReply(parts.joined(separator: "\n"), isError: response != .completed || refused)
+            reply.performed = !performed.isEmpty && !shownOnly && response == .completed && !refused
+            return reply
         }
         end(with: result)
     }
