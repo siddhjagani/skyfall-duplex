@@ -2384,6 +2384,13 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
             ? "Skyfall is not sure this step is harmless. It may spend, send, delete or change something." : nil
     }
 
+    /// Skyfall Duplex: the bundle id of the app an agent's key, click or typing would go to right now (the same
+    /// front app Skyfall's own steps require); nil when it can't be told.
+    public func agentFrontBundleId() async -> String? {
+        let front = await agentTarget()
+        return front.pid > 0 ? bundleIdentifier(pid: front.pid) : nil
+    }
+
     func agentTarget() async -> TargetInfo {
         if let targetOverride { return targetOverride }
         return await TargetReader.read(excludePid: ownPid)

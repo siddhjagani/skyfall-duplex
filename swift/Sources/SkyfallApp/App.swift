@@ -1421,6 +1421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         await real?.answer(call, settings: settings)
                             ?? AgentReply("Skyfall isn't ready.", isError: true)
                     },
+                    frontApp: { [weak real] in await real?.agentFrontBundleId() },
                     started: { [weak voice] request in voice?.plannerStarted(request) },
                     finished: { [weak voice] status, summary in voice?.plannerFinished(status, summary) },
                     show: { [weak self] event in self?.store.snapshot.apply(event) }

@@ -46,6 +46,8 @@ struct DuplexPlannerHooks: Sendable {
     /// Run one Skyfall agent step (look / click / type / press / scroll / open) in this app, under these
     /// settings (which carry the request's app limits, enforced by Skyfall where it acts).
     var step: @Sendable (AgentCall, AgentSettings) async -> AgentReply
+    /// The bundle id of the app Skyfall's next key, click or typing would go to (asked of Skyfall itself).
+    var frontApp: @Sendable () async -> String?
     /// A request started (the text) — for MiniCPM-o.
     var started: @Sendable (String) -> Void
     /// A request ended: status ("done", "failed", "cancelled") and one sentence of what happened.
@@ -118,8 +120,6 @@ final class DuplexPlanner: @unchecked Sendable {
         var browserTypes = 0
         /// How many keys this request pressed in a browser (or an unknown app).
         var browserPresses = 0
-        /// The app the latest reply was about (nil when it couldn't be told).
-        var lastApp: String?
 
         static let unknownApp = "\u{0}unknown"
 
@@ -147,12 +147,7 @@ final class DuplexPlanner: @unchecked Sendable {
             guard let app, app != Self.unknownApp else { return true }
             let ids = apps.filter { DuplexPlanner.appKey($0.value) == DuplexPlanner.appKey(app) }.map(\.key)
             guard !ids.isEmpty else { return true }
-            let browsers = DuplexPlanner.browserBundleIds()
-            guard !browsers.isEmpty else { return true }
-            // Web apps made by a browser (com.google.Chrome.app.…, com.apple.Safari.WebApp.…) count as the browser.
-            return ids.contains { id in
-                browsers.contains { id.caseInsensitiveCompare($0) == .orderedSame || id.lowercased().hasPrefix($0.lowercased() + ".") }
-            }
+            return ids.contains { DuplexPlanner.isWebOrUnknown(bundleId: $0) }
         }
 
         func allows(app: String) -> Bool { apps.values.contains { DuplexPlanner.appKey($0) == DuplexPlanner.appKey(app) } }
@@ -162,6 +157,15 @@ final class DuplexPlanner: @unchecked Sendable {
             settings.setLimits(AgentLimits(apps: apps), for: DuplexPlanner.client)
             return settings
         }
+    }
+
+    /// A browser (or a web app a browser made: com.google.Chrome.app.…, com.apple.Safari.WebApp.…), or an app
+    /// that can't be told. No browser list at all means every app counts as one.
+    static func isWebOrUnknown(bundleId: String?) -> Bool {
+        guard let id = bundleId?.lowercased(), !id.isEmpty else { return true }
+        let browsers = browserBundleIds().map { $0.lowercased() }
+        guard !browsers.isEmpty else { return true }
+        return browsers.contains { id == $0 || id.hasPrefix($0 + ".") }
     }
 
     static func collapsed(_ text: String) -> String {
@@ -423,7 +427,6 @@ final class DuplexPlanner: @unchecked Sendable {
         let frontText = front.isError ? "ERROR: " + Self.screen(front.text, scope, required: false)
             : Self.screen(front.text, scope, required: true)
         scope.learnIds(from: frontText)
-        scope.lastApp = Self.appName(in: frontText)
 
         guard Self.mayShareScreen() else { return finish("failed", "A password field became active, so I stopped.") }
         var messages: [[String: Any]] = [
@@ -469,8 +472,6 @@ final class DuplexPlanner: @unchecked Sendable {
                 show(.statusText(Self.describe(name, args)))
                 let result = await perform(name, args, &scope)
                 scope.learnIds(from: result)
-                if let app = Self.appName(in: result) { scope.lastApp = app }
-                else if result.contains("an app this agent may not use") || result.hasPrefix("(contents withheld") { scope.lastApp = nil }
                 guard Self.mayShareScreen() else { return finish("failed", "A password field became active, so I stopped.") }
                 messages.append(["role": "tool", "tool_call_id": id, "content": Self.wrap(result, scope.tag)])
             }
@@ -526,7 +527,8 @@ final class DuplexPlanner: @unchecked Sendable {
             let text = args["text"] as? String ?? ""
             let app = str("id").flatMap { scope.idApps[$0.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))] }
             var toType = text
-            if scope.isWebOrUnknown(app) {
+            let front = await hooks.frontApp()
+            if scope.isWebOrUnknown(app) || Self.isWebOrUnknown(bundleId: front) {
                 guard let own = Self.ownWordsToType(text, scope) else {
                     return "ERROR: in a browser, type only a phrase the user said, exactly; use open for sites."
                 }
@@ -537,22 +539,21 @@ final class DuplexPlanner: @unchecked Sendable {
             let typed = toType
             return await run([call(.type) { $0.id = str("id"); $0.text = typed; $0.submit = args["submit"] as? Bool }], scope)
         case "press":
-            let target = str("app") ?? scope.lastApp
-            if scope.isWebOrUnknown(target) {
-                let keys = (str("keys") ?? "").lowercased().replacingOccurrences(of: " ", with: "")
-                guard Self.browserKeys.contains(keys) || Self.browserKeys.contains((str("keys") ?? "").lowercased()) else {
+            if let app = str("app") {
+                guard scope.allows(app: app) else { return "ERROR: only apps the user named may be used; \(app) wasn't." }
+                let opened = await hooks.step(call(.open) { $0.app = app }, scope.settings)
+                if opened.isError { return "ERROR: " + Self.screen(opened.text, scope, required: false) }
+            }
+            // Checked against the app the key will actually go to, asked of Skyfall right before pressing.
+            if Self.isWebOrUnknown(bundleId: await hooks.frontApp()) {
+                let keys = (str("keys") ?? "").lowercased()
+                guard Self.browserKeys.contains(keys) || Self.browserKeys.contains(keys.replacingOccurrences(of: " ", with: "")) else {
                     return "ERROR: in a browser only keys for moving around and tabs may be pressed; use type for text."
                 }
                 guard scope.browserPresses < 20 else { return "ERROR: that's enough key presses in the browser for this request." }
                 scope.browserPresses += 1
             }
-            var calls: [AgentCall] = []
-            if let app = str("app") {
-                guard scope.allows(app: app) else { return "ERROR: only apps the user named may be used; \(app) wasn't." }
-                calls.append(call(.open) { $0.app = app })
-            }
-            calls.append(call(.press) { $0.keys = str("keys") })
-            return await run(calls, scope)
+            return await run([call(.press) { $0.keys = str("keys") }], scope)
         case "scroll":
             return await run([call(.scroll) {
                 $0.id = str("id"); $0.direction = str("direction") ?? "down"; $0.amount = args["amount"] as? Int
