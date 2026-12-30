@@ -109,17 +109,40 @@ final class DuplexPlanner: @unchecked Sendable {
         var apps: [String: String]
         /// This request's random marker around screen text, which a page can't guess.
         let tag: String
-        /// Which app each control id the planner was shown belongs to (Skyfall never reuses an id).
+        /// Which app each control id the planner was shown belongs to (Skyfall never reuses an id). The first
+        /// app seen for an id stays; an id seen with two apps is marked unknown, which is treated as a browser.
         var idApps: [String: String] = [:]
+        /// How many times this request typed into a browser (or an unknown field).
+        var browserTypes = 0
 
-        /// Note the ids of a listing the planner was shown, with its app.
+        static let unknownApp = "\u{0}unknown"
+
+        /// Note the ids of a listing the planner was shown, with its app: only real control lines (a dash, then
+        /// the id, at the start of a line), not ids that appear inside screen text.
         mutating func learnIds(from listing: String) {
             guard let app = DuplexPlanner.appName(in: listing),
-                  let pattern = try? NSRegularExpression(pattern: #"\[(e[0-9]+)\]"#) else { return }
+                  let pattern = try? NSRegularExpression(pattern: #"^\s*- \[(e[0-9]+)\] "#, options: [.anchorsMatchLines])
+            else { return }
             let range = NSRange(listing.startIndex..., in: listing)
             for match in pattern.matches(in: listing, range: range) {
-                if let r = Range(match.range(at: 1), in: listing) { idApps[String(listing[r])] = app }
+                guard let r = Range(match.range(at: 1), in: listing) else { continue }
+                let id = String(listing[r])
+                if let known = idApps[id] {
+                    if DuplexPlanner.appKey(known) != DuplexPlanner.appKey(app) { idApps[id] = Self.unknownApp }
+                } else {
+                    idApps[id] = app
+                }
             }
+        }
+
+        /// Whether typing into this app needs the strict rule: a browser (by bundle id), or anything that can't be
+        /// positively told to be another app.
+        func isWebOrUnknown(_ app: String?) -> Bool {
+            guard let app, app != Self.unknownApp else { return true }
+            let ids = apps.filter { DuplexPlanner.appKey($0.value) == DuplexPlanner.appKey(app) }.map(\.key)
+            guard !ids.isEmpty else { return true }
+            let browsers = DuplexPlanner.browserBundleIds()
+            return ids.contains { browsers.contains($0) }
         }
 
         func allows(app: String) -> Bool { apps.values.contains { DuplexPlanner.appKey($0) == DuplexPlanner.appKey(app) } }
@@ -135,19 +158,19 @@ final class DuplexPlanner: @unchecked Sendable {
         text.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
-    /// Apps that open web pages, by name.
-    static func browserNames() -> Set<String> {
+    /// Apps that open web pages, by bundle id.
+    static func browserBundleIds() -> Set<String> {
         guard let probe = URL(string: "https://example.com") else { return [] }
-        var names = Set(NSWorkspace.shared.urlsForApplications(toOpen: probe).map { appKey($0.deletingPathExtension().lastPathComponent) })
-        if let (_, name) = defaultBrowser() { names.insert(appKey(name)) }
-        return names
+        var ids = Set(NSWorkspace.shared.urlsForApplications(toOpen: probe).compactMap { Bundle(url: $0)?.bundleIdentifier })
+        if let (id, _) = defaultBrowser() { ids.insert(id) }
+        return ids
     }
 
     /// Text typed into a browser (or a field whose app isn't known) may carry data off to a site, so it must be a
     /// phrase the person said, exactly as said. Sites go through `open`, which has its own check.
     static func mayTypeInBrowser(_ text: String, _ scope: Scope) -> Bool {
         let typed = collapsed(text)
-        return !typed.isEmpty && scope.said.contains(typed)
+        return !typed.isEmpty && " \(scope.said) ".contains(" \(typed) ")
     }
 
     static func tokens(_ request: String) -> Set<String> {
@@ -477,8 +500,12 @@ final class DuplexPlanner: @unchecked Sendable {
         case "type":
             let text = args["text"] as? String ?? ""
             let app = str("id").flatMap { scope.idApps[$0.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))] }
-            if app.map({ Self.browserNames().contains(Self.appKey($0)) }) ?? true, !Self.mayTypeInBrowser(text, scope) {
-                return "ERROR: in a browser, type only the user's exact words (or a site they named); use open for sites."
+            if scope.isWebOrUnknown(app) {
+                guard Self.mayTypeInBrowser(text, scope) else {
+                    return "ERROR: in a browser, type only a phrase the user said, exactly; use open for sites."
+                }
+                guard scope.browserTypes < 3 else { return "ERROR: that's enough typing in the browser for this request." }
+                scope.browserTypes += 1
             }
             return await run([call(.type) { $0.id = str("id"); $0.text = args["text"] as? String; $0.submit = args["submit"] as? Bool }], scope)
         case "press":
