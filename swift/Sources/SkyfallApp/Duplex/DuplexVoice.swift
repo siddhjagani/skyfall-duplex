@@ -1,4 +1,5 @@
 import Foundation
+import SkyfallCore
 import SkyfallSession
 
 /// Carries a JSON object across queues (it is only read after the hop).
@@ -52,6 +53,14 @@ final class DuplexVoice: @unchecked Sendable {
     private var skyfallBusy = false
     private var lastAction = ""
     private var lastRequest = ""
+    private var lastHeard = ""
+    private var turnEnded = true
+    // The person's microphone choices in Skyfall: muted, push-to-talk not held, or waiting for the wake
+    // phrase all mean MiniCPM-o gets silence too.
+    private var micMuted = true
+    private var holdToTalk = false
+    private var holding = false
+    private var awaitingPhrase = false
 
     init(hooks: DuplexHooks) { self.hooks = hooks }
 
@@ -98,6 +107,10 @@ final class DuplexVoice: @unchecked Sendable {
             guard let self else { return }
             self.queue.async { self.send(unit) }
         }
+        audio.onDrained = { [weak self] in
+            guard let self else { return }
+            self.queue.async { self.finishSpeakingIfDone() }
+        }
         do { try audio.start() } catch { fail("The microphone didn't start: \(error.localizedDescription)") }
     }
 
@@ -126,8 +139,14 @@ final class DuplexVoice: @unchecked Sendable {
 
     // MARK: Audio
 
-    private func send(_ unit: [Float]) {
+    private var listeningAllowed: Bool {
+        !micMuted && !awaitingPhrase && (!holdToTalk || holding)
+    }
+
+    private func send(_ input: [Float]) {
         guard ready, !stopped else { return }
+        // The protocol wants one unit every second; when Skyfall's microphone is muted it gets silence.
+        let unit = listeningAllowed ? input : [Float](repeating: 0, count: input.count)
         realtime.send(["type": "input.append",
                        "input": ["input_id": String(format: "u%06d", unitIndex), "audio_base64": DuplexRealtime.encode(unit)]])
         unitIndex += 1
@@ -155,11 +174,14 @@ final class DuplexVoice: @unchecked Sendable {
                 let samples = DuplexRealtime.decode(audioText)
                 guard !samples.isEmpty else { break }
                 audio.play(samples)
+                turnEnded = false
                 if !speaking {
                     speaking = true
                     if !skyfallBusy { show(.state(.speaking)) }
                 }
-                speakingChanged(spoken.isEmpty ? " " : spoken)
+                // Skyfall's echo filter skips replies without words: until the first words arrive, give it a
+                // stand-in so the sound playing is still covered.
+                speakingChanged(spoken.trimmingCharacters(in: .whitespaces).isEmpty ? "assistant speaking" : spoken)
             }
         case "response.spoken.end":
             let reason = event["reason"] as? String ?? ""
@@ -167,15 +189,8 @@ final class DuplexVoice: @unchecked Sendable {
                 let said = spoken.trimmingCharacters(in: .whitespaces)
                 if !said.isEmpty { DuplexLog.line("voice", "said \(said.count) chars") }
                 spoken = ""
-                if speaking {
-                    speaking = false
-                    // Let the tail of the speech finish playing before Skyfall listens again.
-                    queue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                        guard let self, !self.speaking else { return }
-                        self.speakingChanged(nil)
-                        if !self.skyfallBusy { self.show(.state(.listening)) }
-                    }
-                }
+                turnEnded = true
+                finishSpeakingIfDone()
             }
         case "session.closed":
             let reason = event["reason"] as? String ?? ""
@@ -188,6 +203,15 @@ final class DuplexVoice: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    /// End the echo guard only when the turn is over and its audio has actually played (Skyfall adds its own
+    /// room tail on top).
+    private func finishSpeakingIfDone() {
+        guard speaking, turnEnded, !audio.isPlaying else { return }
+        speaking = false
+        speakingChanged(nil)
+        if !skyfallBusy { show(.state(.listening)) }
     }
 
     private func tell(_ text: String) {
@@ -204,14 +228,27 @@ final class DuplexVoice: @unchecked Sendable {
 
     private func observeOnQueue(_ event: SessionEvent) {
         switch event {
+        case .state(let state):
+            if state == .micMuted { micMuted = true } else if state == .listening { micMuted = false }
+        case .holdingToTalk(let held):
+            holdToTalk = true
+            holding = held
+        case .awaitsPhrase(let waiting):
+            awaitingPhrase = waiting
         case .transcriptFinal(let text):
-            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Nothing said into a password field leaves the Mac.
+            let words = SkyfallCore.redactIfSecureSpeech(text, spoken: true).trimmingCharacters(in: .whitespacesAndNewlines)
+            lastHeard = words
             if !words.isEmpty { tell("[heard] \(words)") }
         case .requestStarted(_, let text):
             skyfallBusy = true
             lastAction = ""
-            lastRequest = text
-            tell("[doing] \(text)")
+            // Only spoken requests are repeated to the model; typed or agent requests stay on the Mac.
+            let spokenRequest = !lastHeard.isEmpty && (text.localizedCaseInsensitiveContains(lastHeard)
+                || lastHeard.localizedCaseInsensitiveContains(text))
+            lastRequest = spokenRequest ? SkyfallCore.redactIfSecureSpeech(text, spoken: true) : "a typed request"
+            lastHeard = ""
+            tell("[doing] \(lastRequest)")
         case .proposedAction(let action):
             lastAction = Self.describe(action)
         case .confirmRequest:

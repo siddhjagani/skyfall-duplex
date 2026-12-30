@@ -57,6 +57,9 @@ final class DuplexAudio: @unchecked Sendable {
     private var collected: [Float] = []
     private(set) var buffersReceived = 0
     var onUnit: (@Sendable ([Float]) -> Void)?
+    /// Called (on the audio queue) when every scheduled speech buffer has actually played.
+    var onDrained: (@Sendable () -> Void)?
+    private var outstanding = 0
 
     func start() throws {
         let bluetooth = Self.defaultInputIsBluetooth()
@@ -122,8 +125,18 @@ final class DuplexAudio: @unchecked Sendable {
         else { return }
         buffer.frameLength = AVAudioFrameCount(samples.count)
         samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
-        player.scheduleBuffer(buffer)
+        queue.sync { outstanding += 1 }
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async {
+                self.outstanding = max(0, self.outstanding - 1)
+                if self.outstanding == 0 { self.onDrained?() }
+            }
+        }
     }
+
+    /// True while scheduled speech is still playing.
+    var isPlaying: Bool { queue.sync { outstanding > 0 } }
 
     private func receive(_ buffer: AVAudioPCMBuffer) {
         buffersReceived += 1
