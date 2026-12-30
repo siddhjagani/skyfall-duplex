@@ -251,6 +251,30 @@ final class DuplexVoice: @unchecked Sendable {
         DuplexLog.line("event", String(text.prefix(12)) + "…")
     }
 
+    // MARK: The planner's progress (Skyfall Duplex plans with a hosted model)
+
+    /// A request went to the planner: describe it to MiniCPM-o only if it is exactly what the person just said.
+    func plannerStarted(_ request: String) {
+        queue.async {
+            self.skyfallBusy = true
+            self.lastAction = ""
+            self.currentSpoken = Date().timeIntervalSince(self.lastHeardAt) < 8
+                && Self.normalized(request) == Self.normalized(self.lastHeard)
+            self.lastRequest = self.currentSpoken ? self.lastHeard : "a request"
+            self.lastHeard = ""
+            self.tell("[doing] \(self.lastRequest)")
+        }
+    }
+
+    /// The planner finished: "done", "failed" or "cancelled", with one sentence of what happened.
+    func plannerFinished(_ status: String, _ summary: String) {
+        queue.async {
+            let what = self.currentSpoken ? summary : (status == "done" ? "the request" : summary)
+            self.tell("[\(status)] \(what)")
+            self.skyfallBusy = false
+        }
+    }
+
     // MARK: Skyfall's events (called on the main actor by the app)
 
     func observe(_ event: SessionEvent) {

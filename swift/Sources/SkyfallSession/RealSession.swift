@@ -2180,8 +2180,19 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     /// `asWritten`: Skyfall put the request together from a control's name, which
     /// may contain any words; nobody corrected themselves in it.
     public func submitRequest(_ text: String, previewOnly: Bool = false, asWritten: Bool = false) {
+        // Skyfall Duplex: requests (spoken or typed) go to its planner instead of the local model.
+        if let handler = externalRequestHandler, !previewOnly {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { handler(trimmed) }
+            return
+        }
         submit(text, previewOnly: previewOnly, asWritten: asWritten, agent: nil)
     }
+
+    /// Skyfall Duplex: set before `start()`. When set, every request goes here instead of the local model.
+    public var externalRequestHandler: (@Sendable (String) -> Void)?
+    /// Skyfall Duplex: set before `start()`. Never load the local language model.
+    public var skipsLocalModel = false
 
     /// The step of a coding agent. False when another request is running.
     func submit(_ agent: AgentTask) -> Bool {
@@ -4729,6 +4740,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     /// app calls this when listening starts, so the first request after a
     /// fresh launch finds the model already there.
     public func warmModel() {
+        // Skyfall Duplex plans with a hosted model: the local one is never loaded.
+        guard !skipsLocalModel else { return }
         let root = modelsRoot
         let started = withLock { () -> Bool in
             if warmedModel != nil || warmingModel { return false }

@@ -1104,6 +1104,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var eventTask: Task<Void, Never>?
     /// Skyfall Duplex: MiniCPM-o 5.5 as the real-time voice (nil when off).
     private var duplex: DuplexVoice?
+    /// Skyfall Duplex: plans requests with a hosted model instead of the local one.
+    private var planner: DuplexPlanner?
     private var tickTimer: Timer?
     private var subscriptions: [AnyCancellable] = []
 
@@ -1356,6 +1358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         eventTask?.cancel()
         duplex?.stop()
         duplex = nil
+        planner = nil
         voicePreview?.cancel()
         replySpeaker.stop()
         replySpeaker.onChange = nil
@@ -1410,6 +1413,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ))
                 duplex = voice
                 voice.start()
+                // Requests go to the hosted planner, which acts with Skyfall's own agent tools; the local model
+                // is never loaded.
+                real.skipsLocalModel = true
+                let planner = DuplexPlanner(hooks: DuplexPlannerHooks(
+                    step: { [weak real] call in
+                        await real?.answer(call, settings: DuplexPlanner.agentSettings)
+                            ?? AgentReply("Skyfall isn't ready.", isError: true)
+                    },
+                    started: { [weak voice] request in voice?.plannerStarted(request) },
+                    finished: { [weak voice] status, summary in voice?.plannerFinished(status, summary) },
+                    show: { [weak self] event in self?.store.snapshot.apply(event) }
+                ))
+                self.planner = planner
+                real.externalRequestHandler = { [weak planner] text in planner?.handle(text) }
             }
         }
         let newSession = SkyfallSession(driver: newDriver)
