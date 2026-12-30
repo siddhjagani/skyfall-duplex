@@ -1,0 +1,38 @@
+name: Build Skyfall Duplex
+
+# Skyfall + MiniCPM-o 5.5 as its real-time duplex voice. Builds on GitHub's public Xcode 27 runner
+# (macOS 27, Apple silicon) and uploads an ad-hoc signed app as an artifact.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: xcodebuild -version && swift --version
+
+      - name: Fetch the pinned runtime
+        run: scripts/fetch_runtime.sh
+
+      - name: Build the app
+        run: scripts/build_app.sh --release
+
+      - name: Package
+        run: |
+          cd build
+          ditto -c -k --sequesterRsrc --keepParent Skyfall.app SkyfallDuplex.zip
+          shasum -a 256 SkyfallDuplex.zip | tee SkyfallDuplex.zip.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SkyfallDuplex
+          path: |
+            build/SkyfallDuplex.zip
+            build/SkyfallDuplex.zip.sha256
+          retention-days: 14
