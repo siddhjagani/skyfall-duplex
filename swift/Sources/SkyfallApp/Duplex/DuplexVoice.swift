@@ -1,3 +1,5 @@
+import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
 import SkyfallCore
 import SkyfallSession
@@ -107,7 +109,11 @@ final class DuplexVoice: @unchecked Sendable {
             self.queue.async { self.send(unit) }
         }
         let hooks = hooks
-        audio.gate = { hooks.mayListen() && !SkyfallCore.focusedFieldIsSecure() }
+        // Fail closed for raw audio: no Accessibility (the focus can't be read) or macOS secure input (on
+        // while any password field or prompt has focus, also ones Accessibility can't see) means silence.
+        audio.gate = {
+            hooks.mayListen() && AXIsProcessTrusted() && !IsSecureEventInputEnabled() && !SkyfallCore.focusedFieldIsSecure()
+        }
         audio.onDrained = { [weak self] in
             guard let self else { return }
             self.queue.async { self.finishSpeakingIfDone() }

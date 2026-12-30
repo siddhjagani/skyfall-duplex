@@ -915,7 +915,8 @@ public final class RealSession: SessionDriver, @unchecked Sendable {
     /// Read from the session's own state (not the bar's), under the lock; anything unknown means no.
     public var mayListenForDuplex: Bool {
         withLock {
-            guard micEnabled else { return false }
+            // The microphone must be on *and* really running: closed until Skyfall is listening.
+            guard micEnabled, mic != nil else { return false }
             if voiceSettings.holdToTalk && !holdToTalkPressed { return false }
             if voiceSettings.activation == .wakePhrase && awakeUntilMs <= uptimeMs() { return false }
             return true
