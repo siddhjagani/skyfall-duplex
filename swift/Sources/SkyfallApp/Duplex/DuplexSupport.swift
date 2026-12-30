@@ -73,9 +73,13 @@ final class DuplexAudio: @unchecked Sendable {
     private var observer: NSObjectProtocol?
     private let watchQueue = DispatchQueue(label: "skyfall.duplex.audio.watch")
 
-    /// Start, and keep it running until `stop()`.
+    /// Start, and keep it running until `stop()`. With no microphone yet, it keeps trying every few seconds.
     func startKept() throws {
-        try start()
+        do {
+            try start()
+        } catch {
+            DuplexLog.line("audio", "microphone not started (\(error.localizedDescription)); trying again shortly")
+        }
         state.withLock { keepRunning = true; lastBufferAt = Date() }
         observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil
@@ -100,7 +104,7 @@ final class DuplexAudio: @unchecked Sendable {
         guard state.withLock({ keepRunning && !restarting }) else { return }
         state.withLock { restarting = true }
         defer { state.withLock { restarting = false; lastBufferAt = Date() } }
-        DuplexLog.line("audio", "audio stopped (\(reason)), restarting")
+        if Self.hasInputDevice() { DuplexLog.line("audio", "audio stopped (\(reason)), restarting") }
         teardown()
         queue.sync {
             collected = []
@@ -109,7 +113,9 @@ final class DuplexAudio: @unchecked Sendable {
         do {
             try start()
         } catch {
-            DuplexLog.line("audio", "restart failed, trying again shortly: \(error.localizedDescription)")
+            if Self.hasInputDevice() {
+                DuplexLog.line("audio", "restart failed, trying again shortly: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -126,9 +132,15 @@ final class DuplexAudio: @unchecked Sendable {
     }
 
     func start() throws {
-        let bluetooth = Self.defaultInputIsBluetooth()
-        let attempts: [Bool] = bluetooth ? [false, false] : [true, false, false]
-        DuplexLog.line("audio", bluetooth ? "Bluetooth microphone: echo cancellation not needed" : "trying echo cancellation")
+        // No microphone connected (the Mac mini has none built in): wait for one instead of starting an engine
+        // with no input, which AVAudioEngine answers with an exception.
+        guard Self.hasInputDevice() else {
+            throw NSError(domain: "duplex.audio", code: -4, userInfo: [NSLocalizedDescriptionKey: "no microphone connected"])
+        }
+        // Echo cancellation (voice processing) is left off: macOS refuses it on many inputs, and Skyfall's own
+        // echo filter and the speaking gate already keep MiniCPM-o from hearing itself.
+        let attempts: [Bool] = [false, false]
+        DuplexLog.line("audio", Self.defaultInputIsBluetooth() ? "Bluetooth microphone" : "microphone")
         var lastError: Error?
         for voiceProcessing in attempts {
             do {
@@ -160,7 +172,8 @@ final class DuplexAudio: @unchecked Sendable {
         let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false)!
         monoInput = mono
         converter = format.sampleRate == 16_000 ? nil : AVAudioConverter(from: mono, to: unitFormat)
-        input.installTap(onBus: 0, bufferSize: 1_600, format: format) { [weak self] buffer, _ in
+        // nil: the bus's own format, so the tap can't mismatch the hardware.
+        input.installTap(onBus: 0, bufferSize: 1_600, format: nil) { [weak self] buffer, _ in
             self?.receive(buffer)
         }
         engine.attach(player)
@@ -248,6 +261,26 @@ final class DuplexAudio: @unchecked Sendable {
                 self.onUnit?(unit)
             }
         }
+    }
+
+    /// Whether a default input device with at least one input channel exists.
+    static func hasInputDevice() -> Bool {
+        var device = AudioObjectID(0)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
+              device != AudioObjectID(kAudioObjectUnknown) else { return false }
+        address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+                                             mScope: kAudioDevicePropertyScopeInput,
+                                             mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return false }
+        let list = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { list.deallocate() }
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, list) == noErr else { return false }
+        let buffers = UnsafeMutableAudioBufferListPointer(list.assumingMemoryBound(to: AudioBufferList.self))
+        return buffers.reduce(0) { $0 + Int($1.mNumberChannels) } > 0
     }
 
     static func defaultInputIsBluetooth() -> Bool {
