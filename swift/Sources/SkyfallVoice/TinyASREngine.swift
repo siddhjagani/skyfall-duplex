@@ -94,6 +94,8 @@ public final class TinyASREngine: StreamingRecognizer, @unchecked Sendable {
     private let queue = DispatchQueue(label: "skyfall.tinyasr", qos: .userInteractive)
     private var session: Handle?
     private var running = false
+    /// Set by stop(): a session created after it is freed instead of used.
+    private var stopped = false
     /// Final words of the sentence being said.
     private var committed: [[String: Any]] = []
     private var speaking = false
@@ -146,9 +148,15 @@ public final class TinyASREngine: StreamingRecognizer, @unchecked Sendable {
             return tinyasr_session_new(models.pointer, language, nil, 0, 0, &err, err.count).map(Handle.init(pointer:))
         }
         guard let made else { throw TinyASREngineError.loadFailed("no session for \(language)") }
-        withLock {
+        let published = withLock { () -> Bool in
+            guard !stopped else { return false }
             session = made
             running = true
+            return true
+        }
+        guard published else {
+            queue.async { tinyasr_session_free(made.pointer) }
+            return
         }
         applyContext()
     }
@@ -159,12 +167,17 @@ public final class TinyASREngine: StreamingRecognizer, @unchecked Sendable {
     }
 
     /// App names as the "title" (highest priority), what is on screen as the "description".
+    /// The session is looked up on the queue, like every other use: stop() clears it before it queues the free.
     private func applyContext() {
-        let (session, title, description) = withLock {
-            (self.session, hints.prefix(100).joined(separator: ", "), screenTerms.joined(separator: ", "))
+        queue.async { [weak self] in
+            guard let self else { return }
+            let (session, title, description) = self.withLock {
+                (self.running ? self.session : nil, self.hints.prefix(100).joined(separator: ", "),
+                 self.screenTerms.joined(separator: ", "))
+            }
+            guard let session else { return }
+            tinyasr_session_set_context(session.pointer, title, description, nil, 0)
         }
-        guard let session else { return }
-        queue.async { tinyasr_session_set_context(session.pointer, title, description, nil, 0) }
     }
 
     public func analyze(samples: [Float]) {
@@ -180,6 +193,7 @@ public final class TinyASREngine: StreamingRecognizer, @unchecked Sendable {
     public func stop() {
         let session = withLock { () -> Handle? in
             running = false
+            stopped = true
             let s = self.session
             self.session = nil
             resultsContinuation?.finish()

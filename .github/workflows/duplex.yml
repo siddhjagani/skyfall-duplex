@@ -25,8 +25,9 @@ jobs:
           set -euo pipefail
           rev=c2e03f26442ab2e4b9e14c3919a85eede2f86d84
           hf=0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239
-          command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; }
+          # The runner's preinstalled Rust toolchain; no install scripts.
           export PATH="$HOME/.cargo/bin:$PATH"
+          cargo --version
           src="$RUNNER_TEMP/tinyasr"
           git init -q "$src" && cd "$src"
           git remote add origin https://github.com/dkaraush/tinyasr.git
@@ -39,6 +40,8 @@ jobs:
           for f in en-es-it-pt.tzf silero_vad.onnx; do
             curl -fsSL "https://huggingface.co/TelegramMessenger/TinyASR/resolve/$hf/models/$f.gz" | gunzip > "$vendor/models/$f"
           done
+          # The model files must be exactly the ones that were tested.
+          (cd "$vendor/models" && shasum -a 256 -c "$GITHUB_WORKSPACE/config/tinyasr.sha256")
           ls -la "$vendor" "$vendor/models"
 
       - name: Build the app

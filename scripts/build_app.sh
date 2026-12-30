@@ -119,6 +119,7 @@ cp "$root/config/models.lock" "$app/Contents/Resources/models.lock"
 cp "$root/keymap.json" "$app/Contents/Resources/keymap.json"
 # Skyfall Duplex: TinyASR's English model and voice detector (fetched in CI into swift/Vendor/tinyasr/models).
 if [ -d "$root/swift/Vendor/tinyasr/models" ]; then
+	(cd "$root/swift/Vendor/tinyasr/models" && shasum -a 256 -c "$root/config/tinyasr.sha256") || { echo "TinyASR model checksum mismatch" >&2; exit 1; }
 	mkdir -p "$app/Contents/Resources/tinyasr"
 	cp "$root/swift/Vendor/tinyasr/models/"* "$app/Contents/Resources/tinyasr/"
 	cp "$root/swift/Vendor/tinyasr/LICENSE" "$app/Contents/Resources/tinyasr/LICENSE" 2>/dev/null || true
