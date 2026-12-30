@@ -3,10 +3,13 @@
 A fork of [Skyfall](https://github.com/PycKamil/skyfall) (MIT / Apache-2.0) that uses
 [MiniCPM-o 5.5](https://huggingface.co/openbmb/MiniCPM-o-5_5) as Skyfall's **real-time, full-duplex voice**.
 
-- MiniCPM-o listens and talks continuously (you can interrupt it) and decides what to do.
-- Every computer task goes to Skyfall's own request pipeline (`do_on_mac`), with Skyfall's bar, card,
-  cursor and confirmations. Skyfall reports the outcome back and MiniCPM-o says what happened.
-- Skyfall's own speech recognition and spoken replies are off in this build; the auto-updater is disabled.
+- **Skyfall's own on-device speech recognition runs the requests.** It is accurate on exact words and starts
+  deciding while you are still talking, so actions happen right after you finish.
+- **MiniCPM-o is the voice.** It hears you full-duplex (you can interrupt it), and gets Skyfall's exact
+  transcript (`[heard]`), progress (`[doing]`) and outcome (`[done]` / `[failed]` / `[confirm]`) as text events,
+  so it acknowledges, reports results, and answers questions and chat. It never acts itself.
+- While MiniCPM-o speaks, Skyfall leaves that sound out of its listening (the hook Skyfall's own spoken replies use),
+  so the assistant's voice never becomes a request. Skyfall's own spoken replies are off; the updater is disabled.
 
 Code: `swift/Sources/SkyfallApp/Duplex/` and a few lines in `App.swift` / `Updates.swift`.
 

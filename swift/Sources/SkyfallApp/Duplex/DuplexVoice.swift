@@ -9,52 +9,35 @@ struct DuplexBox: @unchecked Sendable {
 
 /// What Skyfall Duplex needs from the app. All called on the main actor.
 struct DuplexHooks: Sendable {
-    /// Start a Skyfall request, exactly as if the person had typed it.
-    var submit: @MainActor @Sendable (String) -> Void
-    /// Answer the pending confirmation or question. Returns what happened, for the model.
-    var confirm: @MainActor @Sendable (Bool) -> String
-    /// Stop the running request.
-    var stop: @MainActor @Sendable () -> Void
+    /// MiniCPM-o started speaking (the text so far) or stopped (nil): Skyfall leaves that sound out of
+    /// its own listening, so the assistant's voice never becomes a request.
+    var speaking: @MainActor @Sendable (String?) -> Void
     /// Show something on Skyfall's bar.
     var show: @MainActor @Sendable (SessionEvent) -> Void
 }
 
-/// MiniCPM-o 5.5 as Skyfall's real-time voice: it listens and talks full-duplex, and hands every
-/// computer task to Skyfall's own request pipeline (`do_on_mac`), then tells the person how it went.
+/// MiniCPM-o 5.5 as Skyfall's real-time, full-duplex voice.
+///
+/// Skyfall's own on-device speech recognition hears every request and its agent acts at once (it starts
+/// deciding while the person is still talking). MiniCPM-o hears the person too, and gets Skyfall's exact
+/// transcript and progress as text events, so it can talk back naturally: acknowledge, report the result,
+/// answer questions and chat. It never acts itself, so nothing is done twice and nothing waits for it.
 final class DuplexVoice: @unchecked Sendable {
     static let prompt = """
     You are the voice of Skyfall, an assistant that operates this Mac. You hear the user live and talk back in \
     short, natural English sentences. Always speak English.
 
-    When the user wants something done on the Mac, wait until they have finished the sentence, say "On it", then \
-    call do_on_mac with one clear English instruction for Skyfall, for example "open the Downloads folder", \
-    "open Safari and search for the weather in Mumbai", "click the Send button", "close this window", \
-    "scroll down". Skyfall does it on screen and replies with the result.
-    Wait for the result before saying it is done; then say in a few words what happened. If the result says \
-    Skyfall needs a confirmation or asks a question, ask the user; when they answer yes or no, call confirm. \
-    If the user says stop or cancel, call stop_task.
-    If the user just asks a question or chats, answer without tools. Never do anything the user did not ask for; \
-    if you are unsure what they want, ask.
+    Skyfall itself hears the user and carries out computer tasks on its own. You never operate the computer: \
+    you talk. You receive text events in square brackets:
+    [heard] the exact words the user said. Trust these over what you think you heard.
+    [doing] Skyfall started on a task.
+    [done], [failed] or [cancelled] how the task ended, and what Skyfall did.
+    [confirm] Skyfall needs a yes or no before it acts. Ask the user; Skyfall hears their answer itself.
+    When the user asks for something on the Mac, say a very short acknowledgement like "On it", then when the \
+    task ends say in a few words what happened, for example "Done, Notes is open." If it failed, say so and \
+    suggest trying again. Never claim something was done unless a [done] event says so.
+    If the user asks a question or chats, answer briefly and naturally.
     """
-
-    static var tools: [[String: Any]] { [
-        ["type": "function", "function": [
-            "name": "do_on_mac",
-            "description": "Have Skyfall do one thing on the Mac, described in plain English.",
-            "parameters": ["type": "object", "required": ["request"],
-                           "properties": ["request": ["type": "string", "description": "What to do, e.g. open the Downloads folder"]]],
-        ]],
-        ["type": "function", "function": [
-            "name": "confirm",
-            "description": "Answer Skyfall's pending confirmation or question with yes or no, after the user said so.",
-            "parameters": ["type": "object", "required": ["yes"], "properties": ["yes": ["type": "boolean"]]],
-        ]],
-        ["type": "function", "function": [
-            "name": "stop_task",
-            "description": "Stop what Skyfall is doing.",
-            "parameters": ["type": "object", "properties": [String: Any]()],
-        ]],
-    ] }
 
     private let hooks: DuplexHooks
     private let queue = DispatchQueue(label: "skyfall.duplex.voice")
@@ -64,20 +47,11 @@ final class DuplexVoice: @unchecked Sendable {
     private var ready = false
     private var stopped = false
     private var unitIndex = 0
-    private var handled = Set<String>()
     private var spoken = ""
     private var speaking = false
-
-    /// The Skyfall request a do_on_mac call is waiting for.
-    private struct Pending {
-        var callId: String
-        var text: String
-        var accepted = false
-        var answered = false     // a tool result already went back (confirmation, slow request)
-        var status = ""
-        var action = ""
-    }
-    private var pending: Pending?
+    private var skyfallBusy = false
+    private var lastAction = ""
+    private var lastRequest = ""
 
     init(hooks: DuplexHooks) { self.hooks = hooks }
 
@@ -94,12 +68,12 @@ final class DuplexVoice: @unchecked Sendable {
             self.realtime.send(["type": "session.close"])
             self.audio.stop()
             self.realtime.close()
+            self.speakingChanged(nil)
         }
     }
 
     private func connect() {
         guard !stopped else { return }
-        show(.statusText("Connecting to MiniCPM-o…"))
         guard let url = URL(string: DuplexSettings.url) else { return fail("Bad MiniCPM-o address") }
         do {
             try tunnel.ensure(port: url.port ?? 8066, sshHost: DuplexSettings.sshHost)
@@ -130,13 +104,13 @@ final class DuplexVoice: @unchecked Sendable {
     private func reconnect() {
         ready = false
         audio.stop()
-        show(.statusText("MiniCPM-o disconnected — reconnecting…"))
+        speakingChanged(nil)
         queue.asyncAfter(deadline: .now() + 3) { [weak self] in self?.connect() }
     }
 
     private func fail(_ message: String) {
         DuplexLog.line("duplex", "⚠︎ \(message)")
-        show(.error(message))
+        show(.statusText("MiniCPM-o voice: \(message)"))
         queue.asyncAfter(deadline: .now() + 8) { [weak self] in self?.connect() }
     }
 
@@ -145,13 +119,15 @@ final class DuplexVoice: @unchecked Sendable {
         Task { @MainActor in hooks.show(event) }
     }
 
+    private func speakingChanged(_ text: String?) {
+        let hooks = hooks
+        Task { @MainActor in hooks.speaking(text) }
+    }
+
     // MARK: Audio
 
     private func send(_ unit: [Float]) {
         guard ready, !stopped else { return }
-        var peak: Float = 0
-        for sample in unit { peak = max(peak, abs(sample)) }
-        show(.inputLevel(Double(min(1, peak * 3))))
         realtime.send(["type": "input.append",
                        "input": ["input_id": String(format: "u%06d", unitIndex), "audio_base64": DuplexRealtime.encode(unit)]])
         unitIndex += 1
@@ -163,46 +139,49 @@ final class DuplexVoice: @unchecked Sendable {
         guard let type = event["type"] as? String, !stopped else { return }
         switch type {
         case "session.queue_done":
+            // Tool-calling mode without tools: it is the mode that accepts the text events below.
             realtime.send(["type": "session.init", "payload": [
                 "fc_duplex": true, "generate_audio": true,
-                "system": ["segments": [["kind": "text", "text": Self.prompt]], "tools": Self.tools],
+                "system": ["segments": [["kind": "text", "text": Self.prompt]]],
             ]])
             DuplexLog.line("realtime", "session.init sent")
         case "session.created":
             ready = true
             DuplexLog.line("realtime", "ready")
-            show(.state(.listening))
-            show(.statusText("Listening — MiniCPM-o voice"))
         case "response.spoken.delta":
             let steps = event["steps"] as? [Any] ?? []
             spoken += steps.map { ($0 as? String) ?? (($0 as? [String: Any])?["text"] as? String ?? "") }.joined()
             if let audioText = event["audio"] as? String {
                 let samples = DuplexRealtime.decode(audioText)
+                guard !samples.isEmpty else { break }
                 audio.play(samples)
-                if !speaking, !samples.isEmpty {
+                if !speaking {
                     speaking = true
-                    show(.state(.speaking))
+                    if !skyfallBusy { show(.state(.speaking)) }
                 }
+                speakingChanged(spoken.isEmpty ? " " : spoken)
             }
         case "response.spoken.end":
             let reason = event["reason"] as? String ?? ""
             if reason == "turn_eos" || reason == "listen" {
                 let said = spoken.trimmingCharacters(in: .whitespaces)
-                if !said.isEmpty {
-                    DuplexLog.line("voice", "said \(said.count) chars")
-                    show(.statusText(said))
-                }
+                if !said.isEmpty { DuplexLog.line("voice", "said \(said.count) chars") }
                 spoken = ""
-                speaking = false
-                show(.state(pending == nil ? .listening : .acting))
+                if speaking {
+                    speaking = false
+                    // Let the tail of the speech finish playing before Skyfall listens again.
+                    queue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        guard let self, !self.speaking else { return }
+                        self.speakingChanged(nil)
+                        if !self.skyfallBusy { self.show(.state(.listening)) }
+                    }
+                }
             }
-        case "response.tool_call.done":
-            toolCall(event)
         case "session.closed":
             let reason = event["reason"] as? String ?? ""
             DuplexLog.line("realtime", "session closed: \(reason)")
             if reason == "local_model_busy" {
-                fail("The Mac Studio is busy with another voice session")
+                fail("the Mac Studio is busy with another voice session")
             } else if !stopped {
                 reconnect()
             }
@@ -211,63 +190,10 @@ final class DuplexVoice: @unchecked Sendable {
         }
     }
 
-    private func toolCall(_ event: [String: Any]) {
-        guard let id = event["tool_call_id"] as? String, !handled.contains(id) else { return }
-        if let error = event["error"] as? String {
-            DuplexLog.line("tool", "call did not parse: \(error)")
-            return
-        }
-        guard let call = event["call"] as? [String: Any], let name = call["name"] as? String else { return }
-        handled.insert(id)
-        var args: [String: Any] = [:]
-        if let dict = call["arguments"] as? [String: Any] { args = dict }
-        else if let text = call["arguments"] as? String,
-                let dict = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] { args = dict }
-        DuplexLog.line("tool", name)
-        let hooks = hooks
-        switch name {
-        case "do_on_mac":
-            let request = (args["request"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !request.isEmpty else { return result(id, "ERROR: empty request") }
-            if pending != nil { return result(id, "Skyfall is still doing the previous request. Wait, or say stop.") }
-            pending = Pending(callId: id, text: request)
-            show(.state(.acting))
-            Task { @MainActor in hooks.submit(request) }
-            // Skyfall ignores a request while another one runs: notice that.
-            queue.asyncAfter(deadline: .now() + 3) { [weak self] in
-                guard let self, let p = self.pending, p.callId == id, !p.accepted else { return }
-                self.pending = nil
-                self.result(id, "Skyfall didn't start it (it may be busy). Try again in a moment.")
-            }
-            // A slow request: tell the model it is still going; the outcome follows as an event.
-            queue.asyncAfter(deadline: .now() + 45) { [weak self] in
-                guard let self, var p = self.pending, p.callId == id, !p.answered else { return }
-                p.answered = true
-                self.pending = p
-                self.result(id, "Still working on it: \(p.status.isEmpty ? p.action : p.status)")
-            }
-        case "confirm":
-            let yes = args["yes"] as? Bool ?? false
-            Task { @MainActor in
-                let outcome = hooks.confirm(yes)
-                self.queue.async { self.result(id, outcome) }
-            }
-        case "stop_task":
-            Task { @MainActor in
-                hooks.stop()
-                self.queue.async { self.result(id, "Stopped.") }
-            }
-        default:
-            result(id, "ERROR: unknown tool \(name)")
-        }
-    }
-
-    private func result(_ id: String, _ content: String) {
-        realtime.send(["type": "input.tool_result", "tool_call_id": id, "content": content])
-    }
-
-    private func standalone(_ content: String) {
-        realtime.send(["type": "input.standalone_event", "event_id": UUID().uuidString, "content": content])
+    private func tell(_ text: String) {
+        guard ready, !stopped else { return }
+        realtime.send(["type": "input.standalone_event", "event_id": UUID().uuidString, "content": text])
+        DuplexLog.line("event", String(text.prefix(12)) + "…")
     }
 
     // MARK: Skyfall's events (called on the main actor by the app)
@@ -277,31 +203,31 @@ final class DuplexVoice: @unchecked Sendable {
     }
 
     private func observeOnQueue(_ event: SessionEvent) {
-        guard var p = pending else { return }
         switch event {
-        case .requestStarted:
-            p.accepted = true
-        case .statusText(let text):
-            p.status = text
+        case .transcriptFinal(let text):
+            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !words.isEmpty { tell("[heard] \(words)") }
+        case .requestStarted(_, let text):
+            skyfallBusy = true
+            lastAction = ""
+            lastRequest = text
+            tell("[doing] \(text)")
         case .proposedAction(let action):
-            p.action = Self.describe(action)
-        case .confirmRequest, .permissionRequest:
-            if !p.answered {
-                p.answered = true
-                result(p.callId, "Waiting for the person: Skyfall wants a confirmation before it does this: "
-                    + "\(p.action.isEmpty ? p.text : p.action). Ask the user, then call confirm.")
-            }
+            lastAction = Self.describe(action)
+        case .confirmRequest:
+            tell("[confirm] Skyfall wants a yes or no before it does this: \(lastAction.isEmpty ? lastRequest : lastAction)")
         case .responseDone(let status):
-            let detail = [p.action, p.status].filter { !$0.isEmpty }.joined(separator: " — ")
-            let text = "Skyfall \(status.rawValue): \(detail.isEmpty ? p.text : detail)"
-            if p.answered { standalone(text) } else { result(p.callId, text) }
-            pending = nil
-            show(.state(speaking ? .speaking : .listening))
-            return
+            let what = lastAction.isEmpty ? lastRequest : lastAction
+            switch status {
+            case .completed: tell("[done] \(what)")
+            case .failed: tell("[failed] \(what)")
+            case .cancelled: tell("[cancelled] \(what)")
+            }
+            skyfallBusy = false
+            lastAction = ""
         default:
             break
         }
-        pending = p
     }
 
     static func describe(_ action: ProposedAction) -> String {
@@ -312,7 +238,7 @@ final class DuplexVoice: @unchecked Sendable {
         case .type: return "typed into \(action.label ?? "the field")"
         case .key: return "pressed \(action.keys ?? "the keys")"
         case .scroll: return "scrolled"
-        case .answer: return "answered: \(action.text ?? "")"
+        case .answer: return "answered on screen: \(action.text ?? "")"
         case .decline: return "declined: \(action.text ?? "")"
         case .ask: return "asks: \(action.question ?? "")"
         default: return action.label ?? action.kind.rawValue

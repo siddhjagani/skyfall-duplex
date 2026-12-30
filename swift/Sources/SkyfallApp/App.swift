@@ -1366,8 +1366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             newDriver = demoSession
         } else {
             let real = RealSession(
-                // Skyfall Duplex: MiniCPM-o owns the microphone, so Skyfall's own speech input stays off.
-                micEnabled: DuplexSettings.enabled ? false : settings.micEnabled,
+                micEnabled: settings.micEnabled,
                 modelsRoot: SkyfallCore.modelRoot(),
                 voiceEngine: settings.voiceEngine
             )
@@ -1399,20 +1398,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings.onEchoCancellationChange = { [weak real] in real?.echoCancellationChanged() }
             newDriver = real
             if DuplexSettings.enabled {
+                // Skyfall Duplex: Skyfall's own recognizer runs the requests; MiniCPM-o is the voice that talks
+                // back. While it speaks, Skyfall leaves that sound out (the hook its own spoken replies use).
                 let voice = DuplexVoice(hooks: DuplexHooks(
-                    submit: { [weak self] text in (self?.driver as? RealSession)?.submitRequest(text) },
-                    confirm: { [weak self] yes in
-                        guard let real = self?.driver as? RealSession else { return "Skyfall isn't ready." }
-                        if yes {
-                            if real.confirmPendingRequestByVoice() { return "Confirmed: Skyfall is doing it." }
-                            if real.answerQuestion(yes: true) { return "Answered yes." }
-                            return "There was nothing waiting for a confirmation."
-                        }
-                        if real.answerQuestion(yes: false) { return "Answered no." }
-                        real.cancelCurrentRequest()
-                        return "Cancelled."
+                    speaking: { [weak self] text in
+                        guard let real = self?.driver as? RealSession else { return }
+                        if let text { real.replyStarted(text) } else { real.replyEnded() }
                     },
-                    stop: { [weak self] in (self?.driver as? RealSession)?.cancelCurrentRequest() },
                     show: { [weak self] event in self?.store.snapshot.apply(event) }
                 ))
                 duplex = voice
@@ -1434,11 +1426,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         eventTask = Task { [weak self] in
             for await event in newSession.events {
                 guard !Task.isCancelled else { return }
-                if let self, self.duplex != nil, case .state(.micMuted) = event {
-                    // Skyfall's own microphone is off on purpose: MiniCPM-o is the voice.
-                } else {
-                    self?.store.snapshot.apply(event)
-                }
+                self?.store.snapshot.apply(event)
+                // Skyfall Duplex: tell MiniCPM-o what Skyfall heard and did, so it can talk about it.
                 self?.duplex?.observe(event)
                 // A microphone that was still starting when typing began.
                 if case .state(.listening) = event, let self, self.typing.isOn, !self.settings.holdToTalk {
@@ -1459,7 +1448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let self, VoiceSettings().speakReplies, self.duplex == nil {
                     Self.speakEvent(event, snapshot: store.snapshot, replySpeaker: replySpeaker)
                 }
-                if checkVoice, let self, self.duplex == nil {
+                if checkVoice, let self {
                     // Missing voice models / a silent microphone: say so on
                     // the bar, with the fix.
                     self.voiceHealth.process(
