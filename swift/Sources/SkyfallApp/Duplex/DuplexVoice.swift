@@ -137,12 +137,11 @@ final class DuplexVoice: @unchecked Sendable {
         }
         let hooks = hooks
         audio.gate = { [weak self] in
-            guard hooks.mayListen() else { return false }
-            guard Self.mayShareSpeech() else {
-                self?.noteSecure()
-                return false
-            }
-            return true
+            guard let self else { return false }
+            // The secure check runs first (also while muted), so every password moment is recorded, and the
+            // same 10 s cooldown as transcripts applies to the audio.
+            let shareable = self.speechMayBeShared
+            return shareable && hooks.mayListen()
         }
         audio.onDrained = { [weak self] in
             guard let self else { return }

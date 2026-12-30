@@ -162,8 +162,15 @@ final class DuplexAudio: @unchecked Sendable {
         } else {
             samples = Array(UnsafeBufferPointer(start: channel, count: count))
         }
-        // Decided now, at capture time: muted, push-to-talk not held, or a password field focused.
-        if gate?() != true { samples = [Float](repeating: 0, count: samples.count) }
+        // Decided now, at capture time: muted, push-to-talk not held, or a password moment. A closed gate
+        // also wipes what is waiting to be sent from this second.
+        if gate?() != true {
+            samples = [Float](repeating: 0, count: samples.count)
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.collected = [Float](repeating: 0, count: self.collected.count)
+            }
+        }
         let ready = samples
         queue.async { [weak self] in
             guard let self else { return }
