@@ -399,6 +399,12 @@ final class DuplexPlanner: @unchecked Sendable {
             hooks.finished("failed", "The planner has no API key yet.")
             return
         }
+        guard AXIsProcessTrusted() else {
+            DuplexLog.line("planner", "no Accessibility permission")
+            show(.statusText("Skyfall Duplex needs Accessibility: System Settings › Privacy & Security › Accessibility"))
+            hooks.finished("failed", "I need Accessibility permission first, in System Settings.")
+            return
+        }
         // While a password field or prompt has focus, nothing on screen goes to the hosted model.
         guard Self.mayShareScreen() else {
             hooks.finished("failed", "A password field is active, so I won't read the screen right now.")
